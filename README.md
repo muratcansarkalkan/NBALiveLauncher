@@ -103,8 +103,16 @@ If you are playing **NBA Live 06**, copy the contents of the `06`
 directory into your NBA Live 06 directory and overwrite files when
 prompted.
 
-NBA Live 07 and NBA Live 08 only require the contents of the `all`
-directory.
+To use NBA Live 07 audio in NBA Live 06, copy the team-specific `.abk` and `.ast` files from `NBA LIVE 07\audio\aems` to `NBA LIVE 06\audio\aems`. Then, duplicate `xditties.abk` and `xditties.ast`, rename the copies to `x07tties.abk` and `x07tties.ast`, and place them in `NBA LIVE 06\audio\aems`.
+
+If you are playing **NBA Live 07**, copy the contents of the `2005`
+directory into your NBA Live 2005 directory and overwrite files when
+prompted.
+
+If you are playing **NBA Live 08**, copy the contents of the `06`
+directory into your NBA Live 06 directory and overwrite files when
+prompted.
+
 
 A compatible supported executable is required.
 
@@ -307,7 +315,14 @@ and foul graphics.
 
 Starting 5 packages can also use enriched live-player data, including
 first name, last name, full name, jersey number, position, player portrait,
-team name/city, side, team colors, and team logo. Two-team stat graphics
+team name/city, side, team colors, and team logo. For Starting 5 portraits,
+the launcher first loads `assets\popups\<THEME>\starting5\portraits\<PLAYERPKG>.png`.
+When that PNG is unavailable, it loads the game's `plyrprts~<PLAYERPKG>.big`
+from `sgsm`, then `nba`, then `fe\plyrprts.viv`. This applies to the
+sequential and combined layouts. The fallback uses the game's packaged
+portrait and does not require exporting a PNG.
+
+Two-team stat graphics
 (such as Team Leaders) can bind separate left/right team logos instead of
 assuming the first displayed player is always Home and the second is Away.
 
