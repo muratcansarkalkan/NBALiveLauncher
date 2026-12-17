@@ -43,6 +43,9 @@ IDirect3DTexture9* GetLogoTexture(
     IDirect3DDevice9* device, int databaseTeamID);
 IDirect3DTexture9* GetThemeTexture(
     IDirect3DDevice9* device, const char* relativePath);
+// Load and cache a native player portrait from sgsm, nba, or fe/plyrprts.viv.
+IDirect3DTexture9* GetNativePortraitTexture(IDirect3DDevice9* device, const char* package);
+
 IDirect3DTexture9* GetOverlayTexture(IDirect3DDevice9* device,
     const char* themeName, const char* overlayDirectory,
     const char* relativePath);

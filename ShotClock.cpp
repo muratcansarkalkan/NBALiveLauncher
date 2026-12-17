@@ -6804,6 +6804,9 @@ void RenderStarting5Overlay(IDirect3DDevice9* device)
                 frame.starting5BothPortraits[side][i] = path[0] ?
                     popup::GetOverlayTexture(device, g_customOverlayName,
                         "starting5", path) : nullptr;
+                if (!frame.starting5BothPortraits[side][i] && lineup.values[i][0])
+                    frame.starting5BothPortraits[side][i] =
+                        popup::GetNativePortraitTexture(device, lineup.values[i]);
             }
         }
         // RenderStarting5 only needs a non-empty first payload to enter its draw path.
@@ -6868,6 +6871,9 @@ void RenderStarting5Overlay(IDirect3DDevice9* device)
         frame.starting5PlayerPortraits[i] = portraitPath[0] ?
             popup::GetOverlayTexture(device, g_customOverlayName,
                 "starting5", portraitPath) : nullptr;
+        if (!frame.starting5PlayerPortraits[i] && g_starting5.values[i][0])
+            frame.starting5PlayerPortraits[i] =
+                popup::GetNativePortraitTexture(device, g_starting5.values[i]);
     }
     scoreboard::RenderStarting5(device, frame, g_customOverlayName,
         x, y, opacity);

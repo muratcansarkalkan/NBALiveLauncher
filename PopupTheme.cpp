@@ -1,4 +1,5 @@
 #include "PopupTheme.h"
+#include "NativePortrait.h"
 
 #include <Windows.h>
 #include <cstdarg>
@@ -699,6 +700,45 @@ IDirect3DTexture9* GetOverlayTexture(IDirect3DDevice9* device,
         SetLastError("D3DX failed to load %s (HRESULT=%08X).",
             fullPath, static_cast<unsigned int>(result));
     }
+    g_assets.push_back(asset);
+    return asset.texture;
+}
+
+IDirect3DTexture9* GetNativePortraitTexture(IDirect3DDevice9* device, const char* package)
+{
+    if (!device || !nativeportrait::safePackage(package)) return nullptr;
+    if (device != g_textureDevice) {
+        ReleaseTextures();
+        g_textureDevice = device;
+    }
+    char cacheKey[MAX_PATH] = {};
+    if (sprintf_s(cacheKey, "native-portrait:%s", package) < 0) return nullptr;
+    for (size_t i = 0; i < g_assets.size(); ++i) {
+        if (_stricmp(g_assets[i].path, cacheKey) != 0) continue;
+        if (g_assets[i].texture ||
+            static_cast<LONG>(GetTickCount() - g_assets[i].retryAfter) < 0)
+            return g_assets[i].texture;
+        g_assets.erase(g_assets.begin() + i);
+        break;
+    }
+    AssetTexture asset = {};
+    strcpy_s(asset.path, cacheKey);
+    nativeportrait::Bytes pixels;
+    if (nativeportrait::render(GetGameDirectory(), package, pixels) &&
+        SUCCEEDED(device->CreateTexture(128, 128, 1, 0, D3DFMT_A8R8G8B8,
+            D3DPOOL_MANAGED, &asset.texture, nullptr))) {
+        D3DLOCKED_RECT locked = {};
+        if (SUCCEEDED(asset.texture->LockRect(0, &locked, nullptr, 0))) {
+            for (int y = 0; y < 128; ++y)
+                std::memcpy(static_cast<unsigned char*>(locked.pBits) + y * locked.Pitch,
+                    pixels.data() + y * 128 * 4, 128 * 4);
+            asset.texture->UnlockRect(0);
+        } else {
+            asset.texture->Release();
+            asset.texture = nullptr;
+        }
+    }
+    if (!asset.texture) asset.retryAfter = GetTickCount() + 10000;
     g_assets.push_back(asset);
     return asset.texture;
 }
