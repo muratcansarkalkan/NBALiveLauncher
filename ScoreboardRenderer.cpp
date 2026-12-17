@@ -466,14 +466,15 @@ struct StatTeamPair {
     const popup::TeamVisual* right;
 };
 
-StatTeamPair ResolveStatTeams(const scoreboard::Frame& frame)
+StatTeamPair ResolveStatTeams(const scoreboard::Frame& frame,
+    const char* overlayName, const char* overlayDirectory)
 {
     StatTeamPair result = { nullptr, nullptr };
     const int count = frame.statValueCount < 15 ? frame.statValueCount : 15;
     for (int i = 0; i < count; ++i) {
         const char* value = frame.statValues[i];
         if (!value || !*value) continue;
-        const popup::TeamVisual* team = popup::FindTeamByName(value);
+        const popup::TeamVisual* team = popup::FindOverlayTeamByName(overlayName, overlayDirectory, value);
         if (!team) continue;
         if (!result.left) { result.left = team; continue; }
         if (team->databaseTeamID == result.left->databaseTeamID) continue;
@@ -491,7 +492,8 @@ D3DCOLOR WithOpacity(D3DCOLOR color, int opacity)
 }
 
 D3DCOLOR ResolveLayerColor(const char* binding, D3DCOLOR fallback,
-                           const scoreboard::Frame& frame, int opacity)
+                           const scoreboard::Frame& frame, int opacity,
+                           const char* overlayName, const char* overlayDirectory)
 {
     D3DCOLOR color = fallback;
     if (binding && std::strcmp(binding, "away.primaryColor") == 0)
@@ -520,7 +522,7 @@ D3DCOLOR ResolveLayerColor(const char* binding, D3DCOLOR fallback,
                          std::strcmp(binding, "stat.leftTeamSecondaryColor") == 0 ||
                          std::strcmp(binding, "stat.rightTeamPrimaryColor") == 0 ||
                          std::strcmp(binding, "stat.rightTeamSecondaryColor") == 0)) {
-        const StatTeamPair teams = ResolveStatTeams(frame);
+        const StatTeamPair teams = ResolveStatTeams(frame, overlayName, overlayDirectory);
         const bool left = std::strncmp(binding, "stat.leftTeam", 13) == 0;
         const bool secondary = std::strstr(binding, "SecondaryColor") != nullptr;
         const popup::TeamVisual* team = left ? teams.left : teams.right;
@@ -532,6 +534,10 @@ D3DCOLOR ResolveLayerColor(const char* binding, D3DCOLOR fallback,
         color = frame.starting5PrimaryColor;
     else if (binding && std::strcmp(binding, "starting5.secondaryColor") == 0)
         color = frame.starting5SecondaryColor;
+    else if (binding && std::strcmp(binding, "starting5.awayColor") == 0)
+        color = frame.awayColor;
+    else if (binding && std::strcmp(binding, "starting5.homeColor") == 0)
+        color = frame.homeColor;
     else if (binding && std::strcmp(binding, "outro.awayPrimaryColor") == 0)
         color = frame.awayColor;
     else if (binding && std::strcmp(binding, "outro.homePrimaryColor") == 0)
@@ -564,7 +570,8 @@ bool ResolveLayerText(const scoreboardconfig::Element& element,
                       char* output, size_t capacity,
                       float* defaultHeight,
                       const popupfont::Style& style,
-                      D3DCOLOR* color)
+                      D3DCOLOR* color, const char* overlayName,
+                      const char* overlayDirectory)
 {
     if (element.textTemplate[0]) {
         output[0] = '\0';
@@ -604,7 +611,7 @@ bool ResolveLayerText(const scoreboardconfig::Element& element,
             float tokenHeight = *defaultHeight;
             D3DCOLOR tokenColor = *color;
             if (ResolveLayerText(token, config, frame, value, sizeof(value),
-                    &tokenHeight, style, &tokenColor)) {
+                    &tokenHeight, style, &tokenColor, overlayName, overlayDirectory)) {
                 const size_t available = capacity - written - 1;
                 const size_t valueLength = std::strlen(value);
                 const size_t copyLength = valueLength < available ?
@@ -721,6 +728,52 @@ bool ResolveLayerText(const scoreboardconfig::Element& element,
         if (std::strcmp(b, starting5Bindings[i].name) == 0) {
             const char* value = frame.starting5Values[starting5Bindings[i].index];
             std::snprintf(output, capacity, "%s", value ? value : "");
+            *defaultHeight = style.teamNameHeight;
+            return true;
+        }
+    }
+    if (std::strncmp(b, "starting5.away.", 15) == 0 ||
+        std::strncmp(b, "starting5.home.", 15) == 0) {
+        const int side = b[10] == 'a' ? 0 : 1;
+        const char* field = b + 15;
+        const char* value = nullptr;
+        if (std::strcmp(field, "teamName") == 0)
+            value = frame.starting5BothTeamNames[side];
+        else if (std::strcmp(field, "cityName") == 0)
+            value = frame.starting5BothCityNames[side];
+        else if (std::strncmp(field, "player", 6) == 0 &&
+                 field[6] >= '1' && field[6] <= '5' && field[7] == '.') {
+            const int row = field[6] - '1';
+            const char* suffix = field + 8;
+            if (std::strcmp(suffix, "name") == 0)
+                value = frame.starting5BothNames[side][row];
+            else if (std::strcmp(suffix, "fullName") == 0)
+                value = frame.starting5BothFullNames[side][row];
+            else if (std::strcmp(suffix, "number") == 0)
+                value = frame.starting5BothNumbers[side][row];
+            else if (std::strcmp(suffix, "position") == 0) {
+                static const char* positions[] = {"PG", "SG", "SF", "PF", "C"};
+                value = positions[row];
+            }
+        }
+        if (value) {
+            std::snprintf(output, capacity, "%s", value);
+            *defaultHeight = style.teamNameHeight;
+            return true;
+        }
+    }
+    if (std::strncmp(b, "starting5.player", 16) == 0 &&
+        b[16] >= '1' && b[16] <= '5' && b[17] == '.') {
+        const int row = b[16] - '1';
+        const char* field = b + 18;
+        const char* value = std::strcmp(field, "name") == 0 ?
+            frame.starting5Values[5 + row] :
+            std::strcmp(field, "fullName") == 0 ?
+                frame.starting5PlayerFullNames[row] :
+            std::strcmp(field, "number") == 0 ?
+                frame.starting5PlayerNumbers[row] : nullptr;
+        if (value) {
+            std::snprintf(output, capacity, "%s", value);
             *defaultHeight = style.teamNameHeight;
             return true;
         }
@@ -856,6 +909,12 @@ bool ResolveLayerText(const scoreboardconfig::Element& element,
         *defaultHeight = style.teamNameHeight;
         return true;
     }
+    if (std::strcmp(b, "stat.cityName") == 0) {
+        std::snprintf(output, capacity, "%s",
+            frame.statCityName ? frame.statCityName : "");
+        *defaultHeight = style.teamNameHeight;
+        return true;
+    }
     if (std::strcmp(b, "stat.label1") == 0 ||
         std::strcmp(b, "stat.value1") == 0 ||
         std::strcmp(b, "stat.label2") == 0 ||
@@ -871,7 +930,7 @@ bool ResolveLayerText(const scoreboardconfig::Element& element,
     }
     if (std::strncmp(b, "stat.leftTeam", 13) == 0 ||
         std::strncmp(b, "stat.rightTeam", 14) == 0) {
-        const StatTeamPair teams = ResolveStatTeams(frame);
+        const StatTeamPair teams = ResolveStatTeams(frame, overlayName, overlayDirectory);
         const bool left = std::strncmp(b, "stat.leftTeam", 13) == 0;
         const popup::TeamVisual* team = left ? teams.left : teams.right;
         if (!team) { output[0] = '\0'; return true; }
@@ -1060,12 +1119,12 @@ bool RenderGenericElements(IDirect3DDevice9* device,
             if (e.fillType == scoreboardconfig::FillType::LinearGradient)
                 DrawGradientRect(device, r.x, r.y, r.x + r.width, r.y + r.height,
                     ResolveLayerColor(e.gradientStartBinding,
-                        e.gradientStartColor, frame, opacity),
+                        e.gradientStartColor, frame, opacity, overlayName, overlayDirectory),
                     ResolveLayerColor(e.gradientEndBinding,
-                        e.gradientEndColor, frame, opacity),
+                        e.gradientEndColor, frame, opacity, overlayName, overlayDirectory),
                     e.gradientHorizontal);
             else DrawFilledRect(device, r.x, r.y, r.x + r.width, r.y + r.height,
-                ResolveLayerColor(e.fillBinding, e.fillColor, frame, opacity));
+                ResolveLayerColor(e.fillBinding, e.fillColor, frame, opacity, overlayName, overlayDirectory));
         }
         else if (e.type == scoreboardconfig::ElementType::Image) {
             IDirect3DTexture9* texture = nullptr;
@@ -1085,12 +1144,12 @@ bool RenderGenericElements(IDirect3DDevice9* device,
                 texture = frame.player2TeamLogo;
             else if (std::strcmp(e.binding, "stat.leftTeamLogo") == 0 ||
                      std::strcmp(e.binding, "stat.rightTeamLogo") == 0) {
-                const StatTeamPair teams = ResolveStatTeams(frame);
+                const StatTeamPair teams = ResolveStatTeams(frame, overlayName, overlayDirectory);
                 const popup::TeamVisual* team =
                     std::strcmp(e.binding, "stat.leftTeamLogo") == 0 ?
                     teams.left : teams.right;
-                if (team) texture = popup::GetLogoTexture(
-                    device, team->databaseTeamID);
+                if (team) texture = popup::GetOverlayLogoTexture(
+                    device, overlayName, overlayDirectory, team->databaseTeamID);
             }
             else if (std::strcmp(e.binding, "intro.awayLogo") == 0)
                 texture = frame.awayLogo;
@@ -1098,6 +1157,22 @@ bool RenderGenericElements(IDirect3DDevice9* device,
                 texture = frame.homeLogo;
             else if (std::strcmp(e.binding, "starting5.teamLogo") == 0)
                 texture = frame.starting5TeamLogo;
+            else if (std::strcmp(e.binding, "starting5.away.logo") == 0)
+                texture = frame.starting5BothLogos[0];
+            else if (std::strcmp(e.binding, "starting5.home.logo") == 0)
+                texture = frame.starting5BothLogos[1];
+            else if (std::strncmp(e.binding, "starting5.away.player", 21) == 0 ||
+                     std::strncmp(e.binding, "starting5.home.player", 21) == 0) {
+                const int side = e.binding[10] == 'a' ? 0 : 1;
+                const char* field = e.binding + 15;
+                if (field[6] >= '1' && field[6] <= '5' &&
+                    std::strcmp(field + 7, ".portrait") == 0)
+                    texture = frame.starting5BothPortraits[side][field[6] - '1'];
+            }
+            else if (std::strncmp(e.binding, "starting5.player", 16) == 0 &&
+                     e.binding[16] >= '1' && e.binding[16] <= '5' &&
+                     std::strcmp(e.binding + 17, ".portrait") == 0)
+                texture = frame.starting5PlayerPortraits[e.binding[16] - '1'];
             else if (std::strcmp(e.binding, "starting5.player1Portrait") == 0)
                 texture = frame.starting5PlayerPortraits[0];
             else if (std::strcmp(e.binding, "starting5.player2Portrait") == 0)
@@ -1121,7 +1196,7 @@ bool RenderGenericElements(IDirect3DDevice9* device,
             else if (e.image[0]) texture = popup::GetOverlayTexture(device,
                 overlayName, overlayDirectory, e.image);
             const D3DCOLOR tint = e.tintEnabled ? ResolveLayerColor(
-                e.tintBinding, e.tintColor, frame, opacity) :
+                e.tintBinding, e.tintColor, frame, opacity, overlayName, overlayDirectory) :
                 D3DCOLOR_ARGB(opacity < 0 ? 0 : opacity > 255 ? 255 : opacity,
                     255, 255, 255);
             if (e.imageFit == scoreboardconfig::ImageFit::Stretch)
@@ -1136,7 +1211,7 @@ bool RenderGenericElements(IDirect3DDevice9* device,
                     overlayDirectory)) continue;
             char text[512]; float height; D3DCOLOR color;
             if (!ResolveLayerText(e, config, frame, text, sizeof(text),
-                    &height, style, &color)) continue;
+                    &height, style, &color, overlayName, overlayDirectory)) continue;
             if (e.textColor != D3DCOLOR_XRGB(255, 255, 255) || !e.binding[0])
                 color = e.textColor;
             if (e.fontHeight > 0.0f) height = e.fontHeight;
@@ -1187,8 +1262,8 @@ bool RenderGenericElements(IDirect3DDevice9* device,
             const scoreboardconfig::IndicatorMode mode = foul ?
                 config.foulMode : config.timeoutMode;
             IDirect3DTexture9* image = mode == scoreboardconfig::IndicatorMode::Images ?
-                popup::GetThemeTexture(device, foul ? config.foulImage :
-                    config.timeoutImage) : nullptr;
+                popup::GetOverlayTexture(device, overlayName, overlayDirectory,
+                    foul ? config.foulImage : config.timeoutImage) : nullptr;
             DrawIndicator(device, mode, r, value,
                 foul ? config.maximumTeamFouls : config.maximumTimeouts,
                 foul ? "F" : "TO", image, WithOpacity(style.scoreColor, opacity),
@@ -1335,7 +1410,7 @@ void Render(IDirect3DDevice9* device, const Frame& frame,
     DrawFilledRect(device, left, top, right, bottom, backgroundColor);
     if (config.showBackgroundImage && config.backgroundImage[0]) {
         IDirect3DTexture9* backgroundImage =
-            popup::GetThemeTexture(device, config.backgroundImage);
+            popup::GetOverlayTexture(device, overlayName, "scoreboard", config.backgroundImage);
         int imageAlpha = config.backgroundImageAlpha;
         if (imageAlpha < 0) imageAlpha = 0;
         if (imageAlpha > 255) imageAlpha = 255;
@@ -1452,10 +1527,10 @@ void Render(IDirect3DDevice9* device, const Frame& frame,
         }
         IDirect3DTexture9* foulImage =
             config.foulMode == scoreboardconfig::IndicatorMode::Images ?
-            popup::GetThemeTexture(device, config.foulImage) : nullptr;
+            popup::GetOverlayTexture(device, overlayName, "scoreboard", config.foulImage) : nullptr;
         IDirect3DTexture9* timeoutImage =
             config.timeoutMode == scoreboardconfig::IndicatorMode::Images ?
-            popup::GetThemeTexture(device, config.timeoutImage) : nullptr;
+            popup::GetOverlayTexture(device, overlayName, "scoreboard", config.timeoutImage) : nullptr;
         DrawIndicator(device, config.foulMode,
             ToScreen(config.awayFouls, left, top, scale),
             frame.awayFouls, config.maximumTeamFouls,
@@ -1663,7 +1738,8 @@ void RenderStarting5(IDirect3DDevice9* device, const Frame& frame,
     device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
     device->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
     device->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-    const scoreboardconfig::Config& config = scoreboardconfig::GetStarting5();
+    const scoreboardconfig::Config& config = frame.starting5Both ?
+        scoreboardconfig::GetStarting5Both() : scoreboardconfig::GetStarting5();
     float scale = 1.0f;
     if (config.scaleMode == scoreboardconfig::ScaleMode::Uniform) {
         const float sx = static_cast<float>(viewport.Width) / config.referenceWidth;

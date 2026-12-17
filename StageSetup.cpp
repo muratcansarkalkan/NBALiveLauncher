@@ -76,10 +76,27 @@ static bool BenchLogAt(const char* path, const char* line) {
     return ok;
 }
 static void BenchLog(const char* fmt, ...) {
+    // This flag controls BOTH game-directory and temp-directory identity logs.
+    // Read from the executable directory to match stadiumconfigdetail.
+    static const bool logToFile = []() {
+        char ini[MAX_PATH] = {};
+        DWORD length = GetModuleFileNameA(nullptr, ini, MAX_PATH);
+        if (!length || length >= MAX_PATH) return false;
+        char* slash = strrchr(ini, '\\');
+        if (!slash) return false;
+        strcpy_s(slash + 1, MAX_PATH - static_cast<size_t>(slash + 1 - ini), "main.ini");
+        return GetPrivateProfileIntA("DEBUG", "BENCH_IDENTITY_LOG", 0, ini) != 0;
+    }();
     char line[512] = {};
     va_list args; va_start(args, fmt);
     vsnprintf_s(line, sizeof(line), _TRUNCATE, fmt, args);
     va_end(args);
+    if (!logToFile) {
+        char debug[600] = {};
+        sprintf_s(debug, "[BenchID] %s\n", line);
+        OutputDebugStringA(debug);
+        return;
+    }
     char temp[MAX_PATH] = {};
     DWORD len = GetTempPathA(MAX_PATH, temp);
     bool wrote = false;
@@ -1547,6 +1564,120 @@ void InstallLive08ContextHook()
                 GameCourtSetStadiumNameHook08);
     }
 
+#if defined(_M_IX86)
+// The native Dorna selector reads mode and round from RulesSettings. Supply
+// the configured stage only for forced games, leaving the native path intact.
+int __cdecl ForcedDornaRound06()
+{
+    if (!gForcedStageEnabled || gForcedNativeGameMode != NATIVE_MODE_OFF)
+        return -1;
+    return StageRoundValue(gForcedStage);
+}
+
+__declspec(naked) void DornaStageHook06()
+{
+    __asm {
+        push ecx
+        push edx
+        call ForcedDornaRound06
+        pop edx
+        pop ecx
+        cmp eax, -1
+        je native_mode
+        push 005FD31Dh
+        ret
+    native_mode:
+        mov eax, [ecx+5Ch]
+        cmp eax, 2
+        push 005FD30Ch
+        ret
+    }
+}
+
+// All four versions use the same six-byte mode check with a version-specific offset. The byte guard
+// keeps an unexpected executable revision from receiving the jump.
+void InstallDornaStageHook(uintptr_t address, void* hook, unsigned char modeOffset = 0x5C)
+{
+    unsigned char* site = reinterpret_cast<unsigned char*>(address);
+    const unsigned char expected[] = { 0x8B, 0x41, modeOffset, 0x83, 0xF8, 0x02 };
+    if (std::memcmp(site, expected, sizeof(expected)) != 0) {
+        OutputDebugStringA("[CustomPaths] Dorna hook byte check failed.\n");
+        return;
+    }
+    DWORD oldProtect = 0;
+    if (!VirtualProtect(site, sizeof(expected), PAGE_EXECUTE_READWRITE, &oldProtect))
+        return;
+    site[0] = 0xE9;
+    *reinterpret_cast<int32_t*>(site + 1) = static_cast<int32_t>(
+        reinterpret_cast<uintptr_t>(hook) - (address + 5));
+    site[5] = 0x90;
+    DWORD ignored = 0;
+    VirtualProtect(site, sizeof(expected), oldProtect, &ignored);
+    FlushInstructionCache(GetCurrentProcess(), site, sizeof(expected));
+}
+
+__declspec(naked) void DornaStageHook05()
+{
+    __asm {
+        push ecx
+        push edx
+        call ForcedDornaRound06
+        pop edx
+        pop ecx
+        cmp eax, -1
+        je native_mode
+        push 005EF64Ch
+        ret
+    native_mode:
+        mov eax, [ecx+5Ch]
+        cmp eax, 2
+        push 005EF63Bh
+        ret
+    }
+}
+
+__declspec(naked) void DornaStageHook07()
+{
+    __asm {
+        push ecx
+        push edx
+        call ForcedDornaRound06
+        pop edx
+        pop ecx
+        cmp eax, -1
+        je native_mode
+        push 00686E49h
+        ret
+    native_mode:
+        mov eax, [ecx+5Ch]
+        cmp eax, 2
+        push 00686E35h
+        ret
+    }
+}
+
+__declspec(naked) void DornaStageHook08()
+{
+    __asm {
+        push ecx
+        push edx
+        call ForcedDornaRound06
+        pop edx
+        pop ecx
+        cmp eax, -1
+        je native_mode
+        push 006AAFE0h
+        ret
+    native_mode:
+        mov eax, [ecx+64h]
+        cmp eax, 2
+        push 006AAFCCh
+        ret
+    }
+}
+
+#endif
+
 void Initialize()
     {
         InitializeForcedStageSettings();
@@ -1555,6 +1686,9 @@ void Initialize()
         {
         case 0xCD8005: // NBA Live 2005 1.0 NOCD
             gGameVersion = GAME_LIVE_2005;
+#if defined(_M_IX86)
+            InstallDornaStageHook(0x005EF635, reinterpret_cast<void*>(&DornaStageHook05));
+#endif
             patch::RedirectCall(0x005D8AF1, AddCustomPaths05);
             InstallOpenResolvedGate(0x006C5E6D);
             break;
@@ -1567,6 +1701,7 @@ void Initialize()
                 patch::RedirectCall(0x005E756C, AddCustomPaths06);
                 InstallOpenResolvedGate(0x006DC8F9);
 #if defined(_M_IX86)
+                InstallDornaStageHook(0x005FD306, reinterpret_cast<void*>(&DornaStageHook06));
                 InstallLive06BenchPoseHooks();
                 InstallLive06BenchPositionHooks();
 #endif
@@ -1575,6 +1710,9 @@ void Initialize()
             {
                 // NBA Live 07 1.1 NOCD
                 gGameVersion = GAME_LIVE_07;
+#if defined(_M_IX86)
+                InstallDornaStageHook(0x00686E2F, reinterpret_cast<void*>(&DornaStageHook07));
+#endif
                 patch::RedirectCall(0x0063A19E, AddCustomPaths07);
                 InstallOpenResolvedGate(0x007FF4CE);
             }
@@ -1582,6 +1720,9 @@ void Initialize()
             {
                 // NBA Live 08 1.0 NOCD
                 gGameVersion = GAME_LIVE_08;
+#if defined(_M_IX86)
+                InstallDornaStageHook(0x006AAFC6, reinterpret_cast<void*>(&DornaStageHook08), 0x64);
+#endif
                 patch::RedirectCall(0x00659E0E, AddCustomPaths08);
                 InstallOpenResolvedGate(0x0082E4ED);
                 InstallLive08ContextHook();

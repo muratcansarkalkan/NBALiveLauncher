@@ -7,6 +7,9 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <map>
+#include <list>
+#include <mutex>
 
 namespace popup {
 namespace {
@@ -19,15 +22,26 @@ struct LogoTexture {
 struct AssetTexture {
     char path[MAX_PATH];
     IDirect3DTexture9* texture;
+    DWORD retryAfter = 0;
 };
 
 std::vector<TeamVisual> g_teams;
+struct OverlayTeamCatalog {
+    bool attempted = false;
+    std::vector<TeamVisual> teams;
+};
+std::map<std::string, OverlayTeamCatalog*> g_overlayTeams;
+// Payload capture and render can run on different threads. Catalogs are
+// immutable snapshots: retain old records across F5 so an in-flight payload
+// lookup cannot be invalidated by the render thread reloading its theme.
+std::list<OverlayTeamCatalog> g_overlayTeamStorage;
+std::mutex g_overlayTeamMutex;
 std::vector<LogoTexture> g_logos;
 std::vector<AssetTexture> g_assets;
 IDirect3DDevice9* g_textureDevice = nullptr;
 bool g_loadAttempted = false;
 char g_loadedTheme[64] = {};
-char g_lastError[512] = {};
+thread_local char g_lastError[512] = {};
 char g_themeDirectory[MAX_PATH] = {};
 
 void SetLastError(const char* format, ...)
@@ -195,7 +209,22 @@ D3DCOLOR PackedRgb(unsigned long value, D3DCOLOR fallback)
     return 0xFF000000u | static_cast<D3DCOLOR>(value);
 }
 
-bool ParseTeams(const std::string& json, const std::string& themeDirectory)
+bool SafeRelativeAssetPath(const char* path)
+{
+    if (!path || !*path || *path == '/' || *path == '\\' || std::strchr(path, ':'))
+        return false;
+    const char* segment = path;
+    for (const char* p = path;; ++p) {
+        if (*p != '/' && *p != '\\' && *p) continue;
+        if (p - segment == 2 && segment[0] == '.' && segment[1] == '.') return false;
+        if (!*p) break;
+        segment = p + 1;
+    }
+    return true;
+}
+
+bool ParseTeams(const std::string& json, const std::string& themeDirectory,
+                std::vector<TeamVisual>& output)
 {
     size_t teamsPosition = json.find("\"teams\"");
     if (teamsPosition == std::string::npos) return false;
@@ -234,11 +263,14 @@ bool ParseTeams(const std::string& json, const std::string& themeDirectory)
             sizeof(team.shortCode));
         char relativeLogo[MAX_PATH] = {};
         ReadString(object, "logo", relativeLogo, sizeof(relativeLogo));
-        if (relativeLogo[0]) {
+        if (!relativeLogo[0] && team.shortCode[0])
+            std::snprintf(relativeLogo, sizeof(relativeLogo), "teams\\%s.png", team.shortCode);
+        if (SafeRelativeAssetPath(relativeLogo)) {
             std::string path = themeDirectory + "\\" + relativeLogo;
             for (size_t i = 0; i < path.size(); ++i)
                 if (path[i] == '/') path[i] = '\\';
-            std::strncpy(team.logoPath, path.c_str(), MAX_PATH - 1);
+            if (path.size() < MAX_PATH)
+                std::strncpy(team.logoPath, path.c_str(), MAX_PATH - 1);
         }
         if (ReadInteger(object, "PRIRGB", &primary))
             team.primaryColor = PackedRgb(primary,
@@ -251,10 +283,10 @@ bool ParseTeams(const std::string& json, const std::string& themeDirectory)
         else
             team.secondaryColor = D3DCOLOR_XRGB(220, 220, 220);
 
-        g_teams.push_back(team);
+        output.push_back(team);
         position = next;
     }
-    return !g_teams.empty();
+    return !output.empty();
 }
 
 std::string NormalizeTeamLookup(const char* value)
@@ -280,6 +312,82 @@ std::string NormalizeTeamLookup(const char* value)
 bool LookupEquals(const char* candidate, const std::string& wanted)
 {
     return !wanted.empty() && NormalizeTeamLookup(candidate) == wanted;
+}
+
+std::string NormalizeTeamCode(const char* value)
+{
+    std::string result;
+    if (value) for (const unsigned char* p =
+            reinterpret_cast<const unsigned char*>(value); *p && result.size() < 2; ++p) {
+        if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') continue;
+        result.push_back(static_cast<char>(*p >= 'A' && *p <= 'Z' ? *p - 'A' + 'a' : *p));
+    }
+    return result.size() == 2 ? result : std::string();
+}
+
+OverlayTeamCatalog* OverlayCatalog(const char* themeName, const char* directory)
+{
+    if (!SafeRelativeAssetPath(themeName) || !SafeRelativeAssetPath(directory)) {
+        SetLastError("Invalid local overlay team directory.");
+        return nullptr;
+    }
+    const std::string game = GetGameDirectory();
+    if (game.empty()) { SetLastError("Could not resolve the game directory."); return nullptr; }
+    std::string root = game + "\\assets\\popups\\" + themeName + "\\" + directory;
+    for (char& c : root) if (c == '/') c = '\\';
+    if (root.size() + sizeof("\\teams.json") > MAX_PATH) {
+        SetLastError("Overlay team directory is too long.");
+        return nullptr;
+    }
+    std::string key = root;
+    for (char& c : key) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    std::lock_guard<std::mutex> lock(g_overlayTeamMutex);
+    auto found = g_overlayTeams.find(key);
+    if (found == g_overlayTeams.end()) {
+        g_overlayTeamStorage.emplace_back();
+        found = g_overlayTeams.emplace(key, &g_overlayTeamStorage.back()).first;
+    }
+    auto& catalog = *found->second;
+    if (!catalog.attempted) {
+        catalog.attempted = true;
+        std::string json;
+        const std::string path = root + "\\teams.json";
+        if (!ReadFile(path.c_str(), &json)) {
+            SetLastError("Could not read %s", path.c_str());
+            return &catalog;
+        }
+        if (!ParseTeams(json, root, catalog.teams)) {
+            SetLastError("No valid team records in %s", path.c_str());
+            return &catalog;
+        }
+        g_lastError[0] = '\0';
+    }
+    return &catalog;
+}
+
+IDirect3DTexture9* OverlayLogoPathTexture(IDirect3DDevice9* device, const char* path)
+{
+    if (!device || !path || !*path) return nullptr;
+    if (device != g_textureDevice) { ReleaseTextures(); g_textureDevice = device; }
+    for (const auto& asset : g_assets)
+        if (_stricmp(asset.path, path) == 0) return asset.texture;
+    AssetTexture asset = {};
+    std::strncpy(asset.path, path, MAX_PATH - 1);
+    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
+        SetLastError("Overlay team logo does not exist: %s", path);
+        g_assets.push_back(asset);
+        return nullptr;
+    }
+    const auto loader = GetTextureLoader();
+    if (!loader) { SetLastError("No usable D3DX texture loader found."); return nullptr; }
+    const HRESULT result = loader(device, path, 0xFFFFFFFFu, 0xFFFFFFFFu,
+        1, 0, D3DFMT_UNKNOWN, D3DPOOL_MANAGED, 3, 3, 0, nullptr, nullptr, &asset.texture);
+    if (FAILED(result)) {
+        asset.texture = nullptr;
+        SetLastError("Could not load local team logo: %s", path);
+    } else g_lastError[0] = '\0';
+    g_assets.push_back(asset);
+    return asset.texture;
 }
 
 } // namespace
@@ -312,7 +420,7 @@ bool Load(const char* themeName)
         SetLastError("Could not read %s", jsonPath.c_str());
         return false;
     }
-    if (!ParseTeams(json, themeDirectory)) {
+    if (!ParseTeams(json, themeDirectory, g_teams)) {
         SetLastError("No valid team records in %s", jsonPath.c_str());
         return false;
     }
@@ -322,6 +430,10 @@ bool Load(const char* themeName)
 
 bool Reload(const char* themeName)
 {
+    {
+        std::lock_guard<std::mutex> lock(g_overlayTeamMutex);
+        g_overlayTeams.clear();
+    }
     ReleaseTextures();
     g_teams.clear();
     g_loadAttempted = false;
@@ -393,6 +505,60 @@ const TeamVisual* FindTeamByName(const char* value)
         match = &team;
     }
     return match;
+}
+
+bool LoadOverlayTeams(const char* themeName, const char* overlayDirectory)
+{
+    const auto* catalog = OverlayCatalog(themeName, overlayDirectory);
+    return catalog && !catalog->teams.empty();
+}
+
+const TeamVisual* FindOverlayTeam(const char* themeName,
+    const char* overlayDirectory, int databaseTeamID)
+{
+    const auto* catalog = OverlayCatalog(themeName, overlayDirectory);
+    if (catalog) for (const auto& team : catalog->teams)
+        if (team.databaseTeamID == databaseTeamID) return &team;
+    return nullptr;
+}
+
+const TeamVisual* FindOverlayTeamByShortCode(const char* themeName,
+    const char* overlayDirectory, const char* shortCode)
+{
+    const auto* catalog = OverlayCatalog(themeName, overlayDirectory);
+    const std::string wanted = NormalizeTeamCode(shortCode);
+    if (wanted.empty() || !catalog) return nullptr;
+    for (const auto& team : catalog->teams)
+        if (NormalizeTeamCode(team.shortCode) == wanted) return &team;
+    return nullptr;
+}
+
+const TeamVisual* FindOverlayTeamByName(const char* themeName,
+    const char* overlayDirectory, const char* value)
+{
+    const auto* catalog = OverlayCatalog(themeName, overlayDirectory);
+    const std::string wanted = NormalizeTeamLookup(value);
+    if (wanted.empty() || !catalog) return nullptr;
+    for (const auto& team : catalog->teams)
+        if (LookupEquals(team.abbreviation, wanted) || LookupEquals(team.shortCode, wanted))
+            return &team;
+    const TeamVisual* match = nullptr;
+    for (const auto& team : catalog->teams) {
+        char full[160] = {};
+        std::snprintf(full, sizeof(full), "%s %s", team.cityName, team.teamName);
+        if (!LookupEquals(team.cityName, wanted) && !LookupEquals(team.teamName, wanted) &&
+            !LookupEquals(full, wanted)) continue;
+        if (match && match->databaseTeamID != team.databaseTeamID) return nullptr;
+        match = &team;
+    }
+    return match;
+}
+
+IDirect3DTexture9* GetOverlayLogoTexture(IDirect3DDevice9* device,
+    const char* themeName, const char* overlayDirectory, int databaseTeamID)
+{
+    const auto* team = FindOverlayTeam(themeName, overlayDirectory, databaseTeamID);
+    return team ? OverlayLogoPathTexture(device, team->logoPath) : nullptr;
 }
 
 IDirect3DTexture9* GetLogoTexture(
@@ -500,24 +666,36 @@ IDirect3DTexture9* GetOverlayTexture(IDirect3DDevice9* device,
     std::strncpy(fullPath, path.c_str(), MAX_PATH - 1);
     for (char* p = fullPath; *p; ++p) if (*p == '/') *p = '\\';
     for (size_t i = 0; i < g_assets.size(); ++i)
-        if (_stricmp(g_assets[i].path, fullPath) == 0)
-            return g_assets[i].texture;
+        if (_stricmp(g_assets[i].path, fullPath) == 0) {
+            if (g_assets[i].texture ||
+                static_cast<LONG>(GetTickCount() - g_assets[i].retryAfter) < 0)
+                return g_assets[i].texture;
+            g_assets.erase(g_assets.begin() + i); // Retry a missing/failed image.
+            break;
+        }
 
     AssetTexture asset = {};
     std::strncpy(asset.path, fullPath, MAX_PATH - 1);
     if (GetFileAttributesA(fullPath) == INVALID_FILE_ATTRIBUTES) {
         SetLastError("Overlay image does not exist: %s", fullPath);
+        asset.retryAfter = GetTickCount() + 2000;
         g_assets.push_back(asset);
         return nullptr;
     }
     const D3DXCreateTextureFromFileExAFn loadTexture = GetTextureLoader();
-    if (!loadTexture) return nullptr;
+    if (!loadTexture) {
+        SetLastError("No usable D3DX texture loader found for %s", fullPath);
+        asset.retryAfter = GetTickCount() + 2000;
+        g_assets.push_back(asset);
+        return nullptr;
+    }
     const HRESULT result = loadTexture(device, fullPath,
         0xFFFFFFFFu, 0xFFFFFFFFu, 1, 0, D3DFMT_UNKNOWN,
         D3DPOOL_MANAGED, 0x00000003u, 0x00000003u,
         0, nullptr, nullptr, &asset.texture);
     if (FAILED(result)) {
         asset.texture = nullptr;
+        asset.retryAfter = GetTickCount() + 2000;
         SetLastError("D3DX failed to load %s (HRESULT=%08X).",
             fullPath, static_cast<unsigned int>(result));
     }
@@ -532,6 +710,11 @@ const char* GetLastError()
 
 void Shutdown()
 {
+    {
+        std::lock_guard<std::mutex> lock(g_overlayTeamMutex);
+        g_overlayTeams.clear();
+        g_overlayTeamStorage.clear();
+    }
     ReleaseTextures();
     g_teams.clear();
     g_loadAttempted = false;

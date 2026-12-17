@@ -6,6 +6,12 @@ using namespace plugin;
 const unsigned int RES_X = GetPrivateProfileIntW(L"DISPLAY", L"RES_X", 640, L".\\main.ini");
 const unsigned int RES_Y = GetPrivateProfileIntW(L"DISPLAY", L"RES_Y", 480, L".\\main.ini");
 const unsigned int INTRO = GetPrivateProfileIntW(L"BOOTUP", L"INTRO", 1, L".\\main.ini");
+const unsigned int KEEP_3D_CROWD_VISIBLE = GetPrivateProfileIntW(
+    L"DISPLAY",
+    L"KEEP_3D_CROWD_VISIBLE",
+    1,
+    L".\\main.ini"
+);
 const float ASPECT_RATIO = static_cast<float>(RES_X) / static_cast<float>(RES_Y);
 const float ASPECT_DIFF = ASPECT_RATIO / 1.33333f;
 static float gAspectScale08 = 1.0f;
@@ -614,6 +620,44 @@ namespace live08 {
         CallMethod<0x43BC94>(_t, a2, czXPos, czYPos, czWidth, czHeight, a7, a8);
     }
 
+    // -------------------------------------------------------------------------
+    // NBA Live 08 - keep 3D crowd geometry from being rejected by the native
+    // crowd-specific camera/screen clipping path.
+    //
+    // Verified executable:
+    //   size   10,248,192
+    //   SHA256 54e5a6b1f41b0e45783e7ffdf97bdf9a43daa4aaef1310efa89f1bae981f3161
+    //
+    // Native per-record crowd processor:
+    //   0x006B0600
+    //
+    // Camera-space early reject:
+    //   0x006B0752
+    //
+    // Four crowd-specific screen-plane rejects:
+    //   0x006B0839
+    //   0x006B0861
+    //   0x006B0889
+    //   0x006B08B1
+    //
+    // This is structurally equivalent to the confirmed Live 06 fix and
+    // the mapped Live 07 implementation.
+    // -------------------------------------------------------------------------
+    void InstallKeep3DCrowdVisible08()
+    {
+        if (!KEEP_3D_CROWD_VISIBLE)
+            return;
+
+        // Camera-space early rejection.
+        patch::Nop(0x006B0752, 6);
+
+        // Four crowd-specific clipping-plane rejection branches.
+        patch::Nop(0x006B0839, 6);
+        patch::Nop(0x006B0861, 6);
+        patch::Nop(0x006B0889, 6);
+        patch::Nop(0x006B08B1, 6);
+    }
+
 }
 
 void Install_LIVE08() {
@@ -621,6 +665,7 @@ void Install_LIVE08() {
     // resolutions
     patch::RedirectJump(0x43B341, SetPerspectiveProjection08);
     patch::RedirectJump(0x69F780, SetTestInConicalFrustum08);
+    InstallKeep3DCrowdVisible08();
     InstallHighResolutionAptFonts08();
 
     // ---------------------------------------------------------------------

@@ -1,5 +1,6 @@
 #include "plugin-std.h"
 #include "ShotClock.h"
+#include "PresentationBridge06.h"
 #include "ShotClockGames.h"
 #include <Windows.h>
 #include <cstdint>
@@ -20,15 +21,20 @@
 #include "AntiAliasing.h"
 #include "D3D9HookChain.h"
 #include "GameSetup.h"
+#include "Live07Features06.h"
+#include "SportsTicker.h"
 
 #pragma comment(lib, "d3d9.lib")
 #pragma comment(lib, "shell32.lib")
+
+namespace transition { void Render(IDirect3DDevice9* device) noexcept; }
 
 using namespace plugin;
 
 namespace {
 
 bool g_debugConsoleEnabled = false;
+void AppendDiagnostic(const char* format, ...);
 
 CRITICAL_SECTION g_logLock;
 bool g_logReady = false;
@@ -271,11 +277,14 @@ struct BroadcastIdentity {
     char homeLogoId[16];
     D3DCOLOR awayColor;
     D3DCOLOR homeColor;
+    // Native intro identity remains available even without package teams.json.
+    char awayCity[64];
+    char homeCity[64];
 };
 
 BroadcastIdentity g_broadcast = {
     "AWAY", "HOME", "", "",
-    D3DCOLOR_XRGB(46, 63, 92), D3DCOLOR_XRGB(152, 30, 45)
+    D3DCOLOR_XRGB(46, 63, 92), D3DCOLOR_XRGB(152, 30, 45), "", ""
 };
 
 struct ViolationState {
@@ -344,6 +353,25 @@ struct Starting5State {
 Starting5State g_starting5 = {};
 Starting5State g_starting5Pending = {};
 bool g_starting5LayoutAvailable = false;
+bool g_starting5BothMode = false;
+bool g_starting5BothLayoutAvailable = false;
+Starting5State g_starting5Both[2] = {}; // away, home
+bool g_starting5BothActive = false;
+bool g_starting5BothShown = false;
+DWORD g_starting5BothStartedAt = 0;
+bool g_starting5PresentationSuppressed = false;
+
+void DismissStarting5Presentation(const char* reason)
+{
+    const bool wasVisible = g_starting5.active || g_starting5Pending.active ||
+        g_starting5BothActive;
+    g_starting5.active = false;
+    g_starting5Pending.active = false;
+    g_starting5BothActive = false;
+    g_starting5PresentationSuppressed = true;
+    if (wasVisible)
+        AppendDiagnostic("Starting5 dismissed: reason=%s.\n", reason);
+}
 
 struct OutroState {
     char values[15][128];
@@ -571,9 +599,20 @@ struct LivePlayerData08 {
 struct LiveTeamData08 { int teamId, playerCount; LivePlayerData08 players[12]; };
 struct LiveGameData08 { LiveTeamData08 teams[2]; int homeTeamIndex, awayTeamIndex; DWORD refreshedAt; bool valid; };
 const LiveGameData08* GetLiveGameForVersion(GameVersion version);
+bool IsPlayerLeaderStat(const char* key)
+{
+    return key && (std::strcmp(key, "team_leaders") == 0 ||
+        std::strcmp(key, "leaders_centers") == 0 ||
+        std::strcmp(key, "leaders_point_guards") == 0 ||
+        std::strcmp(key, "leaders_power_forwards") == 0 ||
+        std::strcmp(key, "leaders_shooting_guards") == 0 ||
+        std::strcmp(key, "leaders_small_forwards") == 0);
+}
+
 bool ResolveLivePlayerByDisplayName(
     const char* displayName, GameVersion version,
     int& sideOut, int& slotOut, const LivePlayerData08*& playerOut);
+bool RefreshLiveGameData06(const ExtendedState& state);
 bool RefreshLiveGameData07(const ExtendedState& state);
 bool RefreshLiveGameData08(const ExtendedState& state);
 bool TryReadState(ExtendedState* state);
@@ -1056,6 +1095,10 @@ unsigned int HashOverlayPayload(int type, const BBallString* values, int count)
 void CaptureBroadcastIdentity(int type, const BBallString* values, int count)
 {
     if (type == 3 && count == 15) {
+        CopyText(g_broadcast.awayCity, sizeof(g_broadcast.awayCity),
+            values[1].sharedstring);
+        CopyText(g_broadcast.homeCity, sizeof(g_broadcast.homeCity),
+            values[4].sharedstring);
         CopyText(g_broadcast.awayName, sizeof(g_broadcast.awayName),
             values[2].sharedstring);
         CopyText(g_broadcast.homeName, sizeof(g_broadcast.homeName),
@@ -1172,13 +1215,16 @@ void __fastcall HookPlayCallDataStore(void* thisPtr, void*, DWORD* vector)
 
 void CaptureIntroPayload(DWORD* vector)
 {
-    if (!g_customOverlayEnabled || !g_introLayoutAvailable || !vector)
+    if (!g_customOverlayEnabled || !vector)
         return;
     __try {
         const int count = static_cast<int>(vector[3]);
         const BBallString* values = reinterpret_cast<const BBallString*>(vector[0]);
         if (count != 15 || !values || !values[0].sharedstring ||
             !*values[0].sharedstring) return;
+        // Outro needs native cities/codes even when no custom intro is drawn.
+        CaptureBroadcastIdentity(3, values, count);
+        if (!g_introLayoutAvailable) return;
         const unsigned int hash = HashOverlayPayload(3, values, count);
         // GetOverlayData may expose the same stored intro repeatedly after the
         // animation has completed. Do not create a new presentation merely
@@ -1190,11 +1236,13 @@ void CaptureIntroPayload(DWORD* vector)
         g_intro.payloadHash = hash;
         g_intro.startedAt = GetTickCount();
         g_intro.active = true;
+        g_starting5PresentationSuppressed = false;
+        std::memset(g_starting5Both, 0, sizeof(g_starting5Both));
+        g_starting5BothActive = g_starting5BothShown = false;
         // A new accepted payload is a new presentation instance. Do not let a
         // stale HideOverlays/pause flag from the preceding game suppress it.
         g_introPresentationSuppressed = false;
         g_introTransitionHiddenAt = 0;
-        CaptureBroadcastIdentity(3, values, count);
         AppendDiagnostic(
             "Intro accepted: homeHeading=%s away=%s %s record=%s "
             "home=%s %s record=%s arena=%s location=%s "
@@ -1271,11 +1319,18 @@ void LogPresentationPayload(const char* category, DWORD* vector)
     }
 }
 
+bool g_starting5Enabled06 = false;
+bool g_outroEnabled06 = false;
+
 bool EnsureStarting5LiveCache()
 {
     if (!g_game)
         return false;
 
+    if (g_game->version == GameVersion::Live2006) {
+        ExtendedState state = {};
+        return TryReadState(&state) && RefreshLiveGameData06(state) && g_liveGame06.valid;
+    }
     if (g_game->version == GameVersion::Live2007 && g_liveGame07.valid)
         return true;
     if (g_game->version == GameVersion::Live2008 && g_liveGame08.valid)
@@ -1307,7 +1362,8 @@ bool EnsureStarting5LiveCache()
 
 void CaptureStarting5Payload(DWORD* vector)
 {
-    if (!g_customOverlayEnabled || !g_starting5LayoutAvailable || !vector)
+    if (!g_customOverlayEnabled || !g_starting5LayoutAvailable ||
+        g_starting5PresentationSuppressed || !vector)
         return;
     __try {
         const int count = static_cast<int>(vector[3]);
@@ -1317,6 +1373,34 @@ void CaptureStarting5Payload(DWORD* vector)
             !*values[5].sharedstring)
             return;
         const unsigned int hash = HashOverlayPayload(10, values, count);
+        if (g_starting5BothMode && g_starting5BothLayoutAvailable) {
+            const popup::TeamVisual* payloadTeam = nullptr;
+            popup::LoadOverlayTeams(g_customOverlayName, "starting5");
+            payloadTeam = popup::FindOverlayTeamByShortCode(g_customOverlayName, "starting5", values[10].sharedstring);
+            const LiveGameData08* gameData = g_game ?
+                GetLiveGameForVersion(g_game->version) : nullptr;
+            int side = -1;
+            if (payloadTeam && gameData && gameData->valid) {
+                const int away = gameData->awayTeamIndex;
+                const int home = gameData->homeTeamIndex;
+                if (away >= 0 && away < 2 &&
+                    gameData->teams[away].teamId == payloadTeam->databaseTeamID)
+                    side = 0;
+                else if (home >= 0 && home < 2 &&
+                    gameData->teams[home].teamId == payloadTeam->databaseTeamID)
+                    side = 1;
+            }
+            if (side < 0 && _stricmp(values[10].sharedstring, g_broadcast.awayLogoId) == 0)
+                side = 0;
+            if (side < 0 && _stricmp(values[10].sharedstring, g_broadcast.homeLogoId) == 0)
+                side = 1;
+            if (side < 0 && _stricmp(values[10].sharedstring, g_intro.values[12]) == 0)
+                side = 0;
+            if (side < 0 && _stricmp(values[10].sharedstring, g_intro.values[13]) == 0)
+                side = 1;
+            if (side >= 0 && g_starting5Both[side].payloadHash == hash)
+                return;
+        }
         if ((g_starting5.active && g_starting5.payloadHash == hash) ||
             (g_starting5Pending.active &&
              g_starting5Pending.payloadHash == hash))
@@ -1331,7 +1415,8 @@ void CaptureStarting5Payload(DWORD* vector)
         // polling has populated the live-player cache. Refresh it on demand
         // so the five abbreviated names can be resolved immediately.
         if (g_game &&
-            (g_game->version == GameVersion::Live2007 ||
+            (g_game->version == GameVersion::Live2006 ||
+             g_game->version == GameVersion::Live2007 ||
              g_game->version == GameVersion::Live2008))
             EnsureStarting5LiveCache();
 
@@ -1351,9 +1436,9 @@ void CaptureStarting5Payload(DWORD* vector)
 
         // Prefer the payload team code mapped through teams.json. Fall back to
         // the intro's home/away short codes when necessary.
-        popup::Load(g_customOverlayName);
+        popup::LoadOverlayTeams(g_customOverlayName, "starting5");
         const popup::TeamVisual* starting5Team =
-            popup::FindTeamByShortCode(target->values[10]);
+            popup::FindOverlayTeamByShortCode(g_customOverlayName, "starting5", target->values[10]);
         if (liveGame && liveGame->valid && starting5Team) {
             const int homeIndex = liveGame->homeTeamIndex;
             const int awayIndex = liveGame->awayTeamIndex;
@@ -1372,6 +1457,10 @@ void CaptureStarting5Payload(DWORD* vector)
             else if (_stricmp(target->values[10],
                               g_broadcast.awayLogoId) == 0)
                 starting5Side = 1;
+            else if (_stricmp(target->values[10], g_intro.values[13]) == 0)
+                starting5Side = 0;
+            else if (_stricmp(target->values[10], g_intro.values[12]) == 0)
+                starting5Side = 1;
         }
 
         const int starting5TeamIndex =
@@ -1388,7 +1477,8 @@ void CaptureStarting5Payload(DWORD* vector)
                 kStarting5Positions[i]);
 
             if (!g_game ||
-                (g_game->version != GameVersion::Live2007 &&
+                (g_game->version != GameVersion::Live2006 &&
+                 g_game->version != GameVersion::Live2007 &&
                  g_game->version != GameVersion::Live2008) ||
                 !liveGame || !liveGame->valid ||
                 starting5TeamIndex < 0 || starting5TeamIndex > 1) {
@@ -1482,6 +1572,22 @@ void CaptureStarting5Payload(DWORD* vector)
         target->payloadHash = hash;
         target->startedAt = target == &g_starting5 ? GetTickCount() : 0;
         target->active = true;
+        if (g_starting5BothMode && g_starting5BothLayoutAvailable) {
+            const int side = target->players[0].side == 1 ? 0 :
+                target->players[0].side == 0 ? 1 : -1;
+            if (side >= 0 && !g_starting5BothShown) {
+                g_starting5Both[side] = *target;
+                if (g_starting5Both[0].active && g_starting5Both[1].active) {
+                    g_starting5BothActive = true;
+                    g_starting5BothShown = true;
+                    g_starting5BothStartedAt = GetTickCount();
+                    AppendDiagnostic("Starting5 combined: away=%s home=%s.\n",
+                        g_starting5Both[0].values[10], g_starting5Both[1].values[10]);
+                }
+            }
+            g_starting5.active = false;
+            g_starting5Pending.active = false;
+        }
         AppendDiagnostic(
             "Starting5 accepted: teamCode=%s players=%s,%s,%s,%s,%s "
             "queued=%s.\n",
@@ -2079,11 +2185,11 @@ void __fastcall HookStatsDataStore(void* thisPtr, void*, DWORD* payload)
                         g_genericStat.leaderResolved[leader] = false;
                     }
 
-                    // Team Leaders can put either team in either row. Resolve
+                    // Team/position leaders can put either team in either row. Resolve
                     // raw4/raw8 by EA's own abbreviated name form against the
                     // current 24-player live cache instead of using row order.
                     if (!subtype.playerPayload &&
-                        std::strcmp(subtype.key, "team_leaders") == 0 &&
+                        IsPlayerLeaderStat(subtype.key) &&
                         g_game) {
                         const char* leaderNames[2] = {
                             g_genericStat.values[4],
@@ -5287,6 +5393,8 @@ int __cdecl HookSendEvent(
             g_introTransitionHiddenAt = 0;
             g_starting5.active = false;
             g_starting5Pending.active = false;
+            g_starting5BothActive = false;
+            g_starting5PresentationSuppressed = true;
             g_outro.active = false;
             g_lineups.active = false;
             g_lineupsTransitionHiddenAt = 0;
@@ -5322,8 +5430,11 @@ int __cdecl HookSendEvent(
             if (g_game &&
                 (g_game->version == GameVersion::Live2007 ||
                  g_game->version == GameVersion::Live2008)) {
+                // A normal pregame scene transition can precede the second
+                // team payload. Keep capture available until gameplay begins.
                 g_starting5.active = false;
                 g_starting5Pending.active = false;
+                g_starting5BothActive = false;
                 g_outro.active = false;
                 // FEOverlayLineups is different: Live 08 commonly builds it
                 // during this transition. Keep the captured payload, hide it
@@ -5467,6 +5578,13 @@ int __cdecl HookSendEvent(
             if (stateEvent && g_gameplayStarted) {
                 PollState();
             }
+            if (g_gameplayStarted && g_game &&
+                (g_game->version == GameVersion::Live2007 ||
+                 g_game->version == GameVersion::Live2008) &&
+                (std::strcmp(name, "ScoreShowEvent") == 0 ||
+                 std::strcmp(name, "ScoreClockUpdateEvent") == 0) &&
+                !g_starting5PresentationSuppressed)
+                DismissStarting5Presentation("gameplay-start");
         }
     }
     // Keep ScoreShowEvent available to the custom scoreboard lifecycle code
@@ -5846,10 +5964,31 @@ void BuildPlayoffSeriesText(
 }
 
 void PopulatePlayoffPresentationFrame(IDirect3DDevice9* device,
-    scoreboard::Frame* frame)
+    scoreboard::Frame* frame, const char* teamDirectory)
 {
     if (!device || !frame)
         return;
+
+    const popup::TeamVisual* awayTeam =
+        popup::FindOverlayTeam(g_customOverlayName, teamDirectory, g_lastState.awayTeamDBID);
+    const popup::TeamVisual* homeTeam =
+        popup::FindOverlayTeam(g_customOverlayName, teamDirectory, g_lastState.homeTeamDBID);
+    frame->awayDatabaseTeamID = g_lastState.awayTeamDBID;
+    frame->homeDatabaseTeamID = g_lastState.homeTeamDBID;
+    if (awayTeam) {
+        frame->awayColor = awayTeam->primaryColor;
+        frame->awaySecondaryColor = awayTeam->secondaryColor;
+        if (!frame->awayTeamName) frame->awayTeamName = awayTeam->teamName;
+    }
+    if (homeTeam) {
+        frame->homeColor = homeTeam->primaryColor;
+        frame->homeSecondaryColor = homeTeam->secondaryColor;
+        if (!frame->homeTeamName) frame->homeTeamName = homeTeam->teamName;
+    }
+    frame->awayLogo = popup::GetOverlayLogoTexture(device, g_customOverlayName,
+        teamDirectory, g_lastState.awayTeamDBID);
+    frame->homeLogo = popup::GetOverlayLogoTexture(device, g_customOverlayName,
+        teamDirectory, g_lastState.homeTeamDBID);
 
     GameSetupPostseasonPresentation postseason = {};
     if (!GetGameSetupPostseasonPresentation(&postseason) || !postseason.active)
@@ -5870,10 +6009,6 @@ void PopulatePlayoffPresentationFrame(IDirect3DDevice9* device,
             device, g_customOverlayName, "scoreboard", roundImagePath);
     }
 
-    const popup::TeamVisual* awayTeam =
-        popup::FindTeam(g_lastState.awayTeamDBID);
-    const popup::TeamVisual* homeTeam =
-        popup::FindTeam(g_lastState.homeTeamDBID);
 
     bool homeSeriesLeader = false;
     BuildPlayoffSeriesText(
@@ -5889,9 +6024,9 @@ void PopulatePlayoffPresentationFrame(IDirect3DDevice9* device,
         IDirect3DTexture9* awayLogo = frame->awayLogo;
         IDirect3DTexture9* homeLogo = frame->homeLogo;
         if (!awayLogo && g_lastState.awayTeamDBID >= 0)
-            awayLogo = popup::GetLogoTexture(device, g_lastState.awayTeamDBID);
+            awayLogo = popup::GetOverlayLogoTexture(device, g_customOverlayName, teamDirectory, g_lastState.awayTeamDBID);
         if (!homeLogo && g_lastState.homeTeamDBID >= 0)
-            homeLogo = popup::GetLogoTexture(device, g_lastState.homeTeamDBID);
+            homeLogo = popup::GetOverlayLogoTexture(device, g_customOverlayName, teamDirectory, g_lastState.homeTeamDBID);
         frame->playoffSeriesLeaderLogo = homeSeriesLeader ? homeLogo : awayLogo;
     }
 }
@@ -5904,16 +6039,16 @@ void RenderNativeScoreboard(IDirect3DDevice9* device)
         !g_lastState.clockUnitsPerSecond)
         return;
 
-    popup::Load(g_customOverlayName);
+    popup::LoadOverlayTeams(g_customOverlayName, "scoreboard");
     scoreboardconfig::Load(g_customOverlayName);
     if (!ThemeVisibilityAllowsScoreboard(g_lastState))
         return;
     const scoreboardconfig::Config& scoreboardSettings =
         scoreboardconfig::Get();
     const popup::TeamVisual* awayTeam =
-        popup::FindTeam(g_lastState.awayTeamDBID);
+        popup::FindOverlayTeam(g_customOverlayName, "scoreboard", g_lastState.awayTeamDBID);
     const popup::TeamVisual* homeTeam =
-        popup::FindTeam(g_lastState.homeTeamDBID);
+        popup::FindOverlayTeam(g_customOverlayName, "scoreboard", g_lastState.homeTeamDBID);
 
     scoreboard::Frame frame = {};
     frame.gameClockRaw = g_lastState.gameRaw;
@@ -5937,8 +6072,7 @@ void RenderNativeScoreboard(IDirect3DDevice9* device)
         D3DCOLOR_XRGB(220, 220, 220);
     frame.homeSecondaryColor = homeTeam ? homeTeam->secondaryColor :
         D3DCOLOR_XRGB(220, 220, 220);
-    frame.awayLogo = popup::GetLogoTexture(
-        device, g_lastState.awayTeamDBID);
+    frame.awayLogo = popup::GetOverlayLogoTexture(device, g_customOverlayName, "scoreboard", g_lastState.awayTeamDBID);
     if (g_loggedAwayLogoTeam != g_lastState.awayTeamDBID) {
         g_loggedAwayLogoTeam = g_lastState.awayTeamDBID;
         AppendDiagnostic(
@@ -5947,8 +6081,7 @@ void RenderNativeScoreboard(IDirect3DDevice9* device)
             awayTeam ? awayTeam->logoPath : "<no team entry>",
             frame.awayLogo ? "<none>" : popup::GetLastError());
     }
-    frame.homeLogo = popup::GetLogoTexture(
-        device, g_lastState.homeTeamDBID);
+    frame.homeLogo = popup::GetOverlayLogoTexture(device, g_customOverlayName, "scoreboard", g_lastState.homeTeamDBID);
     if (g_loggedHomeLogoTeam != g_lastState.homeTeamDBID) {
         g_loggedHomeLogoTeam = g_lastState.homeTeamDBID;
         AppendDiagnostic(
@@ -5966,7 +6099,7 @@ void RenderNativeScoreboard(IDirect3DDevice9* device)
         scoreboardSettings.teamNameFormat,
         homeFullName, sizeof(homeFullName), g_broadcast.homeName);
 
-    PopulatePlayoffPresentationFrame(device, &frame);
+    PopulatePlayoffPresentationFrame(device, &frame, "scoreboard");
 
     scoreboard::Render(device, frame, g_customOverlayName);
 }
@@ -6018,6 +6151,47 @@ bool CalculatePresentationAnimation(const scoreboardconfig::Config& config,
     return true;
 }
 
+const popup::TeamVisual* ResolveEventTeamVisual(const char* directory,
+    const char* identity, D3DCOLOR nativeColor, bool possessionText)
+{
+    popup::LoadOverlayTeams(g_customOverlayName, directory);
+    std::string name = identity ? identity : "";
+    const size_t first = name.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos)
+        name.clear();
+    else {
+        name.erase(0, first);
+        name.erase(name.find_last_not_of(" \t\r\n") + 1);
+    }
+    const popup::TeamVisual* team = popup::FindOverlayTeamByName(
+        g_customOverlayName, directory, name.c_str());
+    if (!team && possessionText && name.size() >= 5 &&
+        _stricmp(name.c_str() + name.size() - 5, " ball") == 0) {
+        name.erase(name.size() - 5);
+        const size_t last = name.find_last_not_of(" \t\r\n");
+        if (last == std::string::npos) name.clear();
+        else name.erase(last + 1);
+        team = popup::FindOverlayTeamByName(
+            g_customOverlayName, directory, name.c_str());
+    }
+    if (team) return team;
+
+    const popup::TeamVisual* away = popup::FindOverlayTeam(
+        g_customOverlayName, directory, g_lastState.awayTeamDBID);
+    const popup::TeamVisual* home = popup::FindOverlayTeam(
+        g_customOverlayName, directory, g_lastState.homeTeamDBID);
+    const D3DCOLOR rgb = nativeColor & 0x00FFFFFFu;
+    const bool awaySide = away &&
+        ((g_broadcast.awayColor & 0x00FFFFFFu) == rgb ||
+         (away->primaryColor & 0x00FFFFFFu) == rgb);
+    const bool homeSide = home &&
+        ((g_broadcast.homeColor & 0x00FFFFFFu) == rgb ||
+         (home->primaryColor & 0x00FFFFFFu) == rgb);
+    // Shared team colors do not establish which team owns the event.
+    if (awaySide == homeSide) return nullptr;
+    return awaySide ? away : home;
+}
+
 void RenderViolationOverlay(IDirect3DDevice9* device)
 {
     if (!g_customOverlayEnabled || !g_violation.active ||
@@ -6056,29 +6230,17 @@ void RenderViolationOverlay(IDirect3DDevice9* device)
             opacity = 1.0f - p;
     }
 
-    popup::Load(g_customOverlayName);
-    const popup::TeamVisual* away = popup::FindTeam(g_lastState.awayTeamDBID);
-    const popup::TeamVisual* home = popup::FindTeam(g_lastState.homeTeamDBID);
-    const D3DCOLOR rgb = g_violation.teamColor & 0x00FFFFFFu;
-    const bool awaySide = away &&
-        (away->primaryColor & 0x00FFFFFFu) == rgb;
-    const bool homeSide = home &&
-        (home->primaryColor & 0x00FFFFFFu) == rgb;
-    const popup::TeamVisual* team = awaySide ? away : homeSide ? home : nullptr;
+    const popup::TeamVisual* team = ResolveEventTeamVisual("violation",
+        g_violation.possession, g_violation.teamColor, true);
 
     scoreboard::Frame frame = {};
-    PopulatePlayoffPresentationFrame(device, &frame);
+    PopulatePlayoffPresentationFrame(device, &frame, "violation");
     frame.violationTitle = g_violation.title;
     frame.violationPossession = g_violation.possession;
-    frame.violationTeamColor = g_violation.teamColor;
+    frame.violationTeamColor = team ? team->primaryColor : g_violation.teamColor;
     frame.violationTeamName = team ? team->teamName : "";
-    char violationLogoPath[MAX_PATH] = {};
-    if (team && team->shortCode[0])
-        std::snprintf(violationLogoPath, sizeof(violationLogoPath),
-            "teams\\%s.png", team->shortCode);
-    frame.violationTeamLogo = violationLogoPath[0] ?
-        popup::GetOverlayTexture(device, g_customOverlayName,
-            "violation", violationLogoPath) : nullptr;
+    frame.violationTeamLogo = team ? popup::GetOverlayLogoTexture(device,
+        g_customOverlayName, "violation", team->databaseTeamID) : nullptr;
     scoreboard::RenderViolation(device, frame, g_customOverlayName,
         x, y, opacity);
 }
@@ -6121,20 +6283,20 @@ void RenderPlayerFoulOverlay(IDirect3DDevice9* device)
             opacity = 1.0f - p;
     }
 
-    popup::Load(g_customOverlayName);
-    const popup::TeamVisual* away = popup::FindTeam(g_lastState.awayTeamDBID);
-    const popup::TeamVisual* home = popup::FindTeam(g_lastState.homeTeamDBID);
+    popup::LoadOverlayTeams(g_customOverlayName, "stats");
+    const popup::TeamVisual* away = popup::FindOverlayTeam(g_customOverlayName, "stats", g_lastState.awayTeamDBID);
+    const popup::TeamVisual* home = popup::FindOverlayTeam(g_customOverlayName, "stats", g_lastState.homeTeamDBID);
     const D3DCOLOR rgb = g_playerFoul.teamColor & 0x00FFFFFFu;
     // Player-stat value 13 is the game's two-character team abbreviation.
-    // Match it directly against TEAMABR2 from scoreboard/teams.json.
-    const popup::TeamVisual* team = popup::FindTeamByShortCode(
+    // Match it against TEAMABR2 from this stats package.
+    const popup::TeamVisual* team = popup::FindOverlayTeamByShortCode(g_customOverlayName, "stats", 
         g_playerFoul.logoId);
     if (!team)
-        team = away && (away->primaryColor & 0x00FFFFFFu) == rgb ? away :
-            home && (home->primaryColor & 0x00FFFFFFu) == rgb ? home : nullptr;
+        team = (g_broadcast.awayColor & 0x00FFFFFFu) == rgb ? away :
+            (g_broadcast.homeColor & 0x00FFFFFFu) == rgb ? home : nullptr;
 
     scoreboard::Frame frame = {};
-    PopulatePlayoffPresentationFrame(device, &frame);
+    PopulatePlayoffPresentationFrame(device, &frame, "stats");
     frame.playerFirstName = g_playerFoul.firstName;
     frame.playerLastName = g_playerFoul.lastName;
     frame.playerJerseyNumber = g_playerFoul.jerseyNumber;
@@ -6151,7 +6313,8 @@ void RenderPlayerFoulOverlay(IDirect3DDevice9* device)
     frame.statLabel2 = g_playerFoul.label2;
     frame.statValue2 = g_playerFoul.value2;
     frame.statTeamName = team ? team->teamName : "";
-    frame.statTeamColor = g_playerFoul.teamColor;
+    frame.statCityName = team ? team->cityName : "";
+    frame.statTeamColor = team ? team->primaryColor : g_playerFoul.teamColor;
     frame.statPrimaryColor = team ? team->primaryColor :
         g_playerFoul.teamColor;
     frame.statSecondaryColor = team ? team->secondaryColor :
@@ -6170,21 +6333,44 @@ void RenderPlayerFoulOverlay(IDirect3DDevice9* device)
             static_cast<unsigned int>(frame.statTeamColor & 0x00FFFFFFu));
     }
 
-    char logoPath[MAX_PATH] = {};
     char portraitPath[MAX_PATH] = {};
-    if (g_playerFoul.logoId[0])
-        std::snprintf(logoPath, sizeof(logoPath),
-            "teams\\%s.png", g_playerFoul.logoId);
+
     if (g_playerFoul.portraitId[0] &&
         _stricmp(g_playerFoul.portraitId, "blank__") != 0)
         std::snprintf(portraitPath, sizeof(portraitPath),
             "portraits\\%s.png", g_playerFoul.portraitId);
-    frame.statTeamLogo = logoPath[0] ? popup::GetOverlayTexture(device,
-        g_customOverlayName, "stats", logoPath) : nullptr;
+    frame.statTeamLogo = team ? popup::GetOverlayLogoTexture(device,
+        g_customOverlayName, "stats", team->databaseTeamID) : nullptr;
     frame.playerPortrait = portraitPath[0] ? popup::GetOverlayTexture(device,
         g_customOverlayName, "stats", portraitPath) : nullptr;
     scoreboard::RenderPlayerFoul(device, frame, g_customOverlayName,
         x, y, opacity);
+}
+
+// raw13 names a native logos/overlays/<code>.big graphic. The custom stats
+// popup uses the corresponding <code>.png asset. Codes such as "ho" also
+// identify a team in teams.json, while "le" names an overlay graphic only.
+// Do not require every graphic code to have a team-table entry.
+IDirect3DTexture9* ResolveGenericStatBadge(IDirect3DDevice9* device,
+    bool playerPayload, const char* code, const popup::TeamVisual* team)
+{
+    if (!device) return nullptr;
+    if (playerPayload)
+        return team ? popup::GetOverlayLogoTexture(device, g_customOverlayName,
+            "stats", team->databaseTeamID) : nullptr;
+    if (!code || !*code) return nullptr;
+    if (std::strlen(code) > MAX_PATH - sizeof("teams\\.png")) return nullptr;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(code); *p; ++p)
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+              (*p >= '0' && *p <= '9') || *p == '_' || *p == '-')) return nullptr;
+    char relative[MAX_PATH] = {};
+    std::snprintf(relative, sizeof(relative), "%s.png", code);
+    auto* texture = popup::GetOverlayTexture(device, g_customOverlayName, "stats", relative);
+    if (!texture) {
+        std::snprintf(relative, sizeof(relative), "teams\\%s.png", code);
+        texture = popup::GetOverlayTexture(device, g_customOverlayName, "stats", relative);
+    }
+    return texture;
 }
 
 void RenderGenericStatOverlay(IDirect3DDevice9* device)
@@ -6224,11 +6410,22 @@ void RenderGenericStatOverlay(IDirect3DDevice9* device)
             opacity = 1.0f - p;
     }
 
-    popup::Load(g_customOverlayName);
-    const popup::TeamVisual* team = popup::FindTeamByShortCode(
-        g_genericStat.teamCode);
+    popup::LoadOverlayTeams(g_customOverlayName, "stats");
+    // Fourteen-value team payloads can identify their team by raw0 (city or
+    // name). Some raw13 graphic IDs also match TEAMABR2, so use that as a
+    // fallback when the ID is present in stats/teams.json. Team Leaders has
+    // two player/team rows; its "le" graphic ID identifies neither team.
+    const bool teamPayload = !g_genericStat.playerPayload;
+    const bool teamLeaders = teamPayload &&
+        IsPlayerLeaderStat(g_genericStat.subtypeKey);
+    const popup::TeamVisual* team = teamPayload && g_genericStat.count > 0 ?
+        popup::FindOverlayTeamByName(g_customOverlayName, "stats",
+            g_genericStat.values[0]) : nullptr;
+    if (!team && !teamLeaders)
+        team = popup::FindOverlayTeamByShortCode(g_customOverlayName, "stats",
+            g_genericStat.teamCode);
     scoreboard::Frame frame = {};
-    PopulatePlayoffPresentationFrame(device, &frame);
+    PopulatePlayoffPresentationFrame(device, &frame, "stats");
     const char* genericStatFirstName = g_genericStat.count > 0 ?
         g_genericStat.values[0] : "";
     frame.playerFirstName = genericStatFirstName;
@@ -6243,8 +6440,12 @@ void RenderGenericStatOverlay(IDirect3DDevice9* device)
         g_genericStat.values[4] : "";
     frame.statValue2 = g_genericStat.count > 5 ?
         g_genericStat.values[5] : "";
-    frame.statTeamName = team ? team->teamName : "";
-    frame.statTeamColor = g_genericStat.teamColor;
+    frame.statTeamName = team ? team->teamName :
+        (teamPayload && std::strcmp(g_genericStat.subtypeKey,
+            "team_scoring_run") == 0 && g_genericStat.count > 0 ?
+            g_genericStat.values[0] : "");
+    frame.statCityName = team ? team->cityName : "";
+    frame.statTeamColor = team ? team->primaryColor : g_genericStat.teamColor;
     frame.statPrimaryColor = team ? team->primaryColor :
         g_genericStat.teamColor;
     frame.statSecondaryColor = team ? team->secondaryColor :
@@ -6256,9 +6457,9 @@ void RenderGenericStatOverlay(IDirect3DDevice9* device)
     // Team Leaders: raw4/raw5 and raw8/raw9 are presentation rows, not
     // fixed home/away slots. HookStatsDataStore already resolves each name
     // against the current 24-player cache and stores its real side. Reuse the
-    // normal scoreboard TeamVisual/logo path so raw13 (league logo id) is
+    // local stats TeamVisual/logo path so raw13 (overlay graphic id) is
     // never treated as either player's team identity.
-    if (std::strcmp(g_genericStat.subtypeKey, "team_leaders") == 0) {
+    if (IsPlayerLeaderStat(g_genericStat.subtypeKey)) {
         frame.player1Name = g_genericStat.count > 4 ?
             g_genericStat.values[4] : "";
         frame.player1Value = g_genericStat.count > 5 ?
@@ -6274,9 +6475,9 @@ void RenderGenericStatOverlay(IDirect3DDevice9* device)
             const int teamDatabaseId = side == 0 ? g_lastState.homeTeamDBID :
                 side == 1 ? g_lastState.awayTeamDBID : -1;
             const popup::TeamVisual* leaderTeam = teamDatabaseId >= 0 ?
-                popup::FindTeam(teamDatabaseId) : nullptr;
+                popup::FindOverlayTeam(g_customOverlayName, "stats", teamDatabaseId) : nullptr;
             IDirect3DTexture9* leaderLogo = teamDatabaseId >= 0 ?
-                popup::GetLogoTexture(device, teamDatabaseId) : nullptr;
+                popup::GetOverlayLogoTexture(device, g_customOverlayName, "stats", teamDatabaseId) : nullptr;
             const D3DCOLOR leaderColor = leaderTeam ?
                 leaderTeam->primaryColor :
                 side == 0 ? g_broadcast.homeColor :
@@ -6312,17 +6513,14 @@ void RenderGenericStatOverlay(IDirect3DDevice9* device)
             frame.statValueCount = 15;
     }
 
-    char logoPath[MAX_PATH] = {};
     char portraitPath[MAX_PATH] = {};
-    if (g_genericStat.teamCode[0])
-        std::snprintf(logoPath, sizeof(logoPath), "teams\\%s.png",
-            g_genericStat.teamCode);
+
     if (g_genericStat.portraitId[0] &&
         _stricmp(g_genericStat.portraitId, "blank__") != 0)
         std::snprintf(portraitPath, sizeof(portraitPath),
             "portraits\\%s.png", g_genericStat.portraitId);
-    frame.statTeamLogo = logoPath[0] ? popup::GetOverlayTexture(device,
-        g_customOverlayName, "stats", logoPath) : nullptr;
+    frame.statTeamLogo = ResolveGenericStatBadge(device, g_genericStat.playerPayload,
+        g_genericStat.teamCode, team);
     frame.playerPortrait = portraitPath[0] ? popup::GetOverlayTexture(device,
         g_customOverlayName, "stats", portraitPath) : nullptr;
     scoreboard::RenderStat(device, frame, g_customOverlayName,
@@ -6367,13 +6565,19 @@ void RenderPlayCallOverlay(IDirect3DDevice9* device)
     }
 
     scoreboard::Frame frame = {};
-    PopulatePlayoffPresentationFrame(device, &frame);
-    frame.playCallTeam = g_playCall.team;
+    PopulatePlayoffPresentationFrame(device, &frame, "playcall");
+    const popup::TeamVisual* team = ResolveEventTeamVisual("playcall",
+        g_playCall.team, g_playCall.teamColor, false);
+    frame.playCallTeam = team ? team->teamName : g_playCall.team;
     frame.playCallName = g_playCall.call;
-    frame.playCallTeamColor = g_playCall.teamColor;
-    frame.playCallValues[0] = g_playCall.team;
+    frame.playCallTeamColor = team ? team->primaryColor : g_playCall.teamColor;
+    frame.playCallValues[0] = frame.playCallTeam;
     frame.playCallValues[1] = g_playCall.call;
-    frame.playCallValues[2] = g_playCall.rawColor;
+    char displayColor[32] = {};
+    if (team)
+        std::snprintf(displayColor, sizeof(displayColor), "%u",
+            static_cast<unsigned int>(team->primaryColor & 0x00FFFFFFu));
+    frame.playCallValues[2] = team ? displayColor : g_playCall.rawColor;
     frame.playCallValues[3] = g_playCall.extra;
     scoreboard::RenderPlayCall(device, frame, g_customOverlayName,
         x, y, opacity);
@@ -6417,31 +6621,196 @@ void RenderIntroOverlay(IDirect3DDevice9* device)
     }
 
     scoreboard::Frame frame = {};
-    PopulatePlayoffPresentationFrame(device, &frame);
+    PopulatePlayoffPresentationFrame(device, &frame, "intro");
     for (int i = 0; i < 15; ++i)
         frame.introValues[i] = g_intro.values[i];
-    popup::Load(g_customOverlayName);
-    const popup::TeamVisual* away = popup::FindTeamByShortCode(
+    popup::LoadOverlayTeams(g_customOverlayName, "intro");
+    const popup::TeamVisual* away = popup::FindOverlayTeamByShortCode(g_customOverlayName, "intro", 
         g_intro.values[12]);
-    const popup::TeamVisual* home = popup::FindTeamByShortCode(
+    const popup::TeamVisual* home = popup::FindOverlayTeamByShortCode(g_customOverlayName, "intro", 
         g_intro.values[13]);
+    if (away) { frame.introValues[1] = away->cityName; frame.introValues[2] = away->teamName; }
+    if (home) { frame.introValues[4] = home->cityName; frame.introValues[5] = home->teamName; }
     frame.awayColor = away ? away->primaryColor : g_broadcast.awayColor;
     frame.homeColor = home ? home->primaryColor : g_broadcast.homeColor;
     frame.awaySecondaryColor = away ? away->secondaryColor : frame.awayColor;
     frame.homeSecondaryColor = home ? home->secondaryColor : frame.homeColor;
-    frame.awayLogo = away ? popup::GetLogoTexture(device,
+    frame.awayLogo = away ? popup::GetOverlayLogoTexture(device, g_customOverlayName, "intro",
         away->databaseTeamID) : nullptr;
-    frame.homeLogo = home ? popup::GetLogoTexture(device,
+    frame.homeLogo = home ? popup::GetOverlayLogoTexture(device, g_customOverlayName, "intro",
         home->databaseTeamID) : nullptr;
     scoreboard::RenderIntro(device, frame, g_customOverlayName,
         x, y, opacity);
 }
 
+
+// The 07/08 FEOverlayStartingLineup and FEOverlayOutro data contracts are
+// supplied here for 06. No 07 virtual table, native object or movie is injected.
+// The existing renderer/theme bindings are reused without an ABI transplant.
+bool ReadStarting5Package06(DWORD nativeId, char* output, size_t capacity)
+{
+    if (!g_originalGetPlayerPackage) return false;
+    BBallString package = {};
+    __try {
+        // 0x5126C0 constructs its output string; its incoming ECX is unused.
+        g_originalGetPlayerPackage(nullptr, &package, &nativeId);
+        CopyText(output, capacity, package.sharedstring);
+        using DestroyStringFn = void (__thiscall*)(BBallString*);
+        reinterpret_cast<DestroyStringFn>(0x00415430)(&package);
+        return output[0] != '\0';
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+bool SupplyStarting5Payload06(int side)
+{
+    if (!g_starting5LayoutAvailable || !EnsureStarting5LiveCache()) return false;
+    const int index = side == 0 ? g_liveGame06.homeTeamIndex : g_liveGame06.awayTeamIndex;
+    if (index < 0 || index > 1) return false;
+    popup::LoadOverlayTeams(g_customOverlayName, "starting5");
+    const auto& roster = g_liveGame06.teams[index];
+    const popup::TeamVisual* team = popup::FindOverlayTeam(g_customOverlayName, "starting5", roster.teamId);
+    const char* code = team && team->shortCode[0] ? team->shortCode :
+        side == 0 ? g_broadcast.homeLogoId : g_broadcast.awayLogoId;
+    if (!code || !*code) return false;
+    char text[11][128] = {};
+    BBallString strings[11] = {};
+    static const int slots[5] = {4, 3, 2, 1, 0};
+    for (int row = 0; row < 5; ++row) {
+        const auto& player = roster.players[slots[row]];
+        if (!player.valid || !player.shortDisplayName[0]) return false;
+        // Missing portrait packages do not suppress the names/numbers/positions.
+        ReadStarting5Package06(static_cast<DWORD>(player.nativePlayerId), text[row], sizeof(text[row]));
+        CopyText(text[5 + row], sizeof(text[5 + row]), player.shortDisplayName);
+    }
+    CopyText(text[10], sizeof(text[10]), code);
+    CopyText(side == 0 ? g_broadcast.homeLogoId : g_broadcast.awayLogoId, 16, code);
+    for (int i = 0; i < 11; ++i) strings[i].sharedstring = text[i];
+    DWORD vector[4] = {reinterpret_cast<DWORD>(strings), 0, 0, 11};
+    g_starting5.active = g_starting5Pending.active = false;
+    CaptureStarting5Payload(vector);
+    return g_starting5BothMode ? g_starting5Both[side == 0 ? 1 : 0].active :
+        g_starting5.active;
+}
+
+bool SupplyOutroPayload06()
+{
+    ExtendedState state = {};
+    if (!g_outroLayoutAvailable || !TryReadState(&state) ||
+        state.homeScore < 0 || state.awayScore < 0) return false;
+    popup::LoadOverlayTeams(g_customOverlayName, "outro");
+    const popup::TeamVisual* home = popup::FindOverlayTeam(g_customOverlayName, "outro", state.homeTeamDBID);
+    const popup::TeamVisual* away = popup::FindOverlayTeam(g_customOverlayName, "outro", state.awayTeamDBID);
+    char text[15][128] = {};
+    // Reuse known arena/location/league text from this match's native intro.
+    for (int i : {8, 9, 14}) CopyText(text[i], sizeof(text[i]), g_intro.values[i]);
+    CopyText(text[0], sizeof(text[0]), "FINAL");
+    CopyText(text[1], sizeof(text[1]), away ? away->cityName : g_broadcast.awayCity);
+    CopyText(text[2], sizeof(text[2]), away ? away->teamName : g_broadcast.awayName);
+    CopyText(text[4], sizeof(text[4]), home ? home->cityName : g_broadcast.homeCity);
+    CopyText(text[5], sizeof(text[5]), home ? home->teamName : g_broadcast.homeName);
+    std::snprintf(text[10], sizeof(text[10]), "%d", state.awayScore);
+    std::snprintf(text[11], sizeof(text[11]), "%d", state.homeScore);
+    CopyText(text[12], sizeof(text[12]), away ? away->shortCode : g_broadcast.awayLogoId);
+    CopyText(text[13], sizeof(text[13]), home ? home->shortCode : g_broadcast.homeLogoId);
+    BBallString strings[15] = {};
+    for (int i = 0; i < 15; ++i) strings[i].sharedstring = text[i];
+    DWORD vector[4] = {reinterpret_cast<DWORD>(strings), 0, 0, 15};
+    CaptureOutroPayload(vector);
+    return g_outro.active;
+}
+
+void PollPresentationBridge06()
+{
+    if (!g_customOverlayEnabled || !g_game || g_game->version != GameVersion::Live2006) return;
+    static unsigned consumed = 0;
+    static DWORD lastAttempt = 0;
+    const auto state = presentation06::Read();
+    if (state.revision == consumed) return;
+    const DWORD now = GetTickCount();
+    // Hidden must take effect immediately, including skip/exit and tipoff.
+    if (state.phase != presentation06::Phase::Hidden && now - lastAttempt < 100) return;
+    lastAttempt = now;
+    if (state.phase != presentation06::Phase::Hidden)
+        g_starting5.active = g_starting5Pending.active = false;
+    g_outro.active = false;
+    bool supplied = true;
+    switch (state.phase) {
+    case presentation06::Phase::Hidden:
+        DismissStarting5Presentation("06-hidden/skip-or-tipoff");
+        break;
+    case presentation06::Phase::HomeStarting5:
+        supplied = g_starting5PresentationSuppressed ||
+            !g_starting5Enabled06 || SupplyStarting5Payload06(0);
+        if (supplied && !g_starting5PresentationSuppressed &&
+            g_starting5BothMode && g_starting5Enabled06)
+            supplied = SupplyStarting5Payload06(1);
+        break;
+    case presentation06::Phase::AwayStarting5:
+        supplied = g_starting5PresentationSuppressed || !g_starting5Enabled06 ||
+            (g_starting5BothMode && g_starting5BothShown) ||
+            SupplyStarting5Payload06(1); break;
+    case presentation06::Phase::Outro:
+        supplied = !g_outroEnabled06 || SupplyOutroPayload06(); break;
+    default: break;
+    }
+    if (supplied) {
+        consumed = state.revision;
+        if (g_starting5.active) g_starting5.startedAt = state.startedAt;
+        if (g_starting5BothActive && state.phase == presentation06::Phase::HomeStarting5)
+            g_starting5BothStartedAt = state.startedAt;
+        if (g_outro.active) g_outro.startedAt = state.startedAt;
+        AppendDiagnostic("06 presentation bridge: phase=%d bank=%u revision=%u Starting5=%s Outro=%s.\n",
+            static_cast<int>(state.phase), state.bank, state.revision,
+            g_starting5.active ? "visible" : "off", g_outro.active ? "visible" : "off");
+    }
+}
+
 void RenderStarting5Overlay(IDirect3DDevice9* device)
 {
     if (!g_customOverlayEnabled || !g_starting5LayoutAvailable ||
-        g_fullScreenTransitionActive || !device)
+        g_starting5PresentationSuppressed ||
+        (g_fullScreenTransitionActive && (!g_game || g_game->version != GameVersion::Live2006)) || !device)
         return;
+    if (g_starting5BothMode && g_starting5BothLayoutAvailable) {
+        if (!g_starting5BothActive) return;
+        float x, y, opacity;
+        if (!CalculatePresentationAnimation(scoreboardconfig::GetStarting5Both(),
+                g_starting5BothStartedAt, &g_starting5BothActive, &x, &y, &opacity))
+            return;
+        popup::LoadOverlayTeams(g_customOverlayName, "starting5");
+        scoreboard::Frame frame = {};
+        PopulatePlayoffPresentationFrame(device, &frame, "starting5");
+        frame.starting5Both = true;
+        char path[MAX_PATH] = {};
+        for (int side = 0; side < 2; ++side) {
+            const Starting5State& lineup = g_starting5Both[side];
+            const popup::TeamVisual* team = popup::FindOverlayTeamByShortCode(g_customOverlayName, "starting5", lineup.values[10]);
+            frame.starting5BothTeamNames[side] = team ? team->teamName : lineup.values[10];
+            frame.starting5BothCityNames[side] = team ? team->cityName : "";
+            frame.starting5BothLogos[side] = team ?
+                popup::GetOverlayLogoTexture(device, g_customOverlayName,
+                    "starting5", team->databaseTeamID) : nullptr;
+            if (side == 0) frame.awayColor = team ? team->primaryColor : g_broadcast.awayColor;
+            else frame.homeColor = team ? team->primaryColor : g_broadcast.homeColor;
+            for (int i = 0; i < 5; ++i) {
+                frame.starting5BothNames[side][i] = lineup.values[5 + i];
+                frame.starting5BothFullNames[side][i] = lineup.players[i].resolved ?
+                    lineup.players[i].fullName : lineup.values[5 + i];
+                frame.starting5BothNumbers[side][i] = lineup.players[i].jerseyNumber;
+                path[0] = '\0';
+                if (lineup.values[i][0])
+                    std::snprintf(path, sizeof(path), "portraits\\%s.png", lineup.values[i]);
+                frame.starting5BothPortraits[side][i] = path[0] ?
+                    popup::GetOverlayTexture(device, g_customOverlayName,
+                        "starting5", path) : nullptr;
+            }
+        }
+        // RenderStarting5 only needs a non-empty first payload to enter its draw path.
+        frame.starting5Values[5] = g_starting5Both[0].values[5];
+        scoreboard::RenderStarting5(device, frame, g_customOverlayName, x, y, opacity);
+        return;
+    }
     if (!g_starting5.active && g_starting5Pending.active) {
         g_starting5 = g_starting5Pending;
         g_starting5.startedAt = GetTickCount();
@@ -6455,8 +6824,8 @@ void RenderStarting5Overlay(IDirect3DDevice9* device)
             &g_starting5.active, &x, &y, &opacity))
         return;
 
-    popup::Load(g_customOverlayName);
-    const popup::TeamVisual* team = popup::FindTeamByShortCode(
+    popup::LoadOverlayTeams(g_customOverlayName, "starting5");
+    const popup::TeamVisual* team = popup::FindOverlayTeamByShortCode(g_customOverlayName, "starting5", 
         g_starting5.values[10]);
     const bool awaySide = _stricmp(g_starting5.values[10],
         g_broadcast.awayLogoId) == 0;
@@ -6464,7 +6833,7 @@ void RenderStarting5Overlay(IDirect3DDevice9* device)
         g_broadcast.homeLogoId) == 0;
 
     scoreboard::Frame frame = {};
-    PopulatePlayoffPresentationFrame(device, &frame);
+    PopulatePlayoffPresentationFrame(device, &frame, "starting5");
     for (int i = 0; i < 11; ++i)
         frame.starting5Values[i] = g_starting5.values[i];
     for (int i = 0; i < 5; ++i) {
@@ -6487,8 +6856,9 @@ void RenderStarting5Overlay(IDirect3DDevice9* device)
     frame.starting5TeamColor = team ? team->primaryColor : fallback;
     frame.starting5PrimaryColor = frame.starting5TeamColor;
     frame.starting5SecondaryColor = team ? team->secondaryColor : fallback;
-    frame.starting5TeamLogo = team ? popup::GetLogoTexture(device,
-        team->databaseTeamID) : nullptr;
+    frame.starting5TeamLogo = team ?
+        popup::GetOverlayLogoTexture(device, g_customOverlayName,
+            "starting5", team->databaseTeamID) : nullptr;
     char portraitPath[MAX_PATH] = {};
     for (int i = 0; i < 5; ++i) {
         portraitPath[0] = '\0';
@@ -6503,10 +6873,37 @@ void RenderStarting5Overlay(IDirect3DDevice9* device)
         x, y, opacity);
 }
 
+IDirect3DTexture9* ResolveOutroTeamLogo(IDirect3DDevice9* device,
+    const popup::TeamVisual* team, const char* nativeCode)
+{
+    if (!device) return nullptr;
+    // A local record owns its configured logo. Legacy packages without that
+    // record still load their own teams/<native-code>.png directly.
+    if (team)
+        return popup::GetOverlayLogoTexture(device, g_customOverlayName,
+            "outro", team->databaseTeamID);
+    if (!nativeCode) return nullptr;
+    char code[3] = {};
+    int length = 0;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(nativeCode);
+         *p; ++p) {
+        if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') continue;
+        if (length == 2 || !((*p >= 'a' && *p <= 'z') ||
+            (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9')))
+            return nullptr;
+        code[length++] = static_cast<char>(*p >= 'A' && *p <= 'Z' ?
+            *p - 'A' + 'a' : *p);
+    }
+    if (length != 2) return nullptr;
+    char path[32] = {};
+    std::snprintf(path, sizeof(path), "teams\\%s.png", code);
+    return popup::GetOverlayTexture(device, g_customOverlayName, "outro", path);
+}
+
 void RenderOutroOverlay(IDirect3DDevice9* device)
 {
     if (!g_customOverlayEnabled || !g_outroLayoutAvailable ||
-        g_fullScreenTransitionActive || !g_outro.active || !device)
+        (g_fullScreenTransitionActive && (!g_game || g_game->version != GameVersion::Live2006)) || !g_outro.active || !device)
         return;
     const scoreboardconfig::Config& config = scoreboardconfig::GetOutro();
     float x, y, opacity;
@@ -6514,23 +6911,23 @@ void RenderOutroOverlay(IDirect3DDevice9* device)
             &g_outro.active, &x, &y, &opacity))
         return;
 
-    popup::Load(g_customOverlayName);
-    const popup::TeamVisual* away = popup::FindTeamByShortCode(
+    popup::LoadOverlayTeams(g_customOverlayName, "outro");
+    const popup::TeamVisual* away = popup::FindOverlayTeamByShortCode(g_customOverlayName, "outro", 
         g_outro.values[12]);
-    const popup::TeamVisual* home = popup::FindTeamByShortCode(
+    const popup::TeamVisual* home = popup::FindOverlayTeamByShortCode(g_customOverlayName, "outro", 
         g_outro.values[13]);
     scoreboard::Frame frame = {};
-    PopulatePlayoffPresentationFrame(device, &frame);
+    PopulatePlayoffPresentationFrame(device, &frame, "outro");
     for (int i = 0; i < 15; ++i)
         frame.outroValues[i] = g_outro.values[i];
+    if (away) { frame.outroValues[1] = away->cityName; frame.outroValues[2] = away->teamName; }
+    if (home) { frame.outroValues[4] = home->cityName; frame.outroValues[5] = home->teamName; }
     frame.awayColor = away ? away->primaryColor : g_broadcast.awayColor;
     frame.homeColor = home ? home->primaryColor : g_broadcast.homeColor;
     frame.awaySecondaryColor = away ? away->secondaryColor : frame.awayColor;
     frame.homeSecondaryColor = home ? home->secondaryColor : frame.homeColor;
-    frame.awayLogo = away ? popup::GetLogoTexture(device,
-        away->databaseTeamID) : nullptr;
-    frame.homeLogo = home ? popup::GetLogoTexture(device,
-        home->databaseTeamID) : nullptr;
+    frame.awayLogo = ResolveOutroTeamLogo(device, away, g_outro.values[12]);
+    frame.homeLogo = ResolveOutroTeamLogo(device, home, g_outro.values[13]);
     scoreboard::RenderOutro(device, frame, g_customOverlayName,
         x, y, opacity);
 }
@@ -6546,22 +6943,24 @@ void RenderLineupsOverlay(IDirect3DDevice9* device)
             &g_lineups.active, &x, &y, &opacity))
         return;
 
-    popup::Load(g_customOverlayName);
-    const popup::TeamVisual* away = popup::FindTeamByShortCode(
+    popup::LoadOverlayTeams(g_customOverlayName, "lineups");
+    const popup::TeamVisual* away = popup::FindOverlayTeamByShortCode(g_customOverlayName, "lineups", 
         g_lineups.values[10]);
-    const popup::TeamVisual* home = popup::FindTeamByShortCode(
+    const popup::TeamVisual* home = popup::FindOverlayTeamByShortCode(g_customOverlayName, "lineups", 
         g_lineups.values[12]);
     scoreboard::Frame frame = {};
-    PopulatePlayoffPresentationFrame(device, &frame);
+    PopulatePlayoffPresentationFrame(device, &frame, "lineups");
     for (int i = 0; i < 14; ++i)
         frame.lineupsValues[i] = g_lineups.values[i];
+    if (away) frame.lineupsValues[11] = away->teamName;
+    if (home) frame.lineupsValues[13] = home->teamName;
     frame.awayColor = away ? away->primaryColor : g_broadcast.awayColor;
     frame.homeColor = home ? home->primaryColor : g_broadcast.homeColor;
     frame.awaySecondaryColor = away ? away->secondaryColor : frame.awayColor;
     frame.homeSecondaryColor = home ? home->secondaryColor : frame.homeColor;
-    frame.awayLogo = away ? popup::GetLogoTexture(device,
+    frame.awayLogo = away ? popup::GetOverlayLogoTexture(device, g_customOverlayName, "lineups",
         away->databaseTeamID) : nullptr;
-    frame.homeLogo = home ? popup::GetLogoTexture(device,
+    frame.homeLogo = home ? popup::GetOverlayLogoTexture(device, g_customOverlayName, "lineups",
         home->databaseTeamID) : nullptr;
     scoreboard::RenderLineups(device, frame, g_customOverlayName,
         x, y, opacity);
@@ -6571,6 +6970,7 @@ using OverlayRenderFn = void (*)(IDirect3DDevice9*);
 
 void RenderConfiguredOverlays(IDirect3DDevice9* device)
 {
+    PollPresentationBridge06();
     scoreboardconfig::Load(g_customOverlayName);
     scoreboardconfig::LoadViolation(g_customOverlayName);
     scoreboardconfig::LoadPlayCall(g_customOverlayName);
@@ -6645,6 +7045,14 @@ void CheckPopupHotReload(IDirect3DDevice9* device)
             g_customOverlayName);
         const bool starting5Loaded = scoreboardconfig::ReloadStarting5(
             g_customOverlayName);
+        g_starting5BothMode = starting5Loaded &&
+            scoreboardconfig::GetStarting5().starting5Both;
+        g_starting5BothLayoutAvailable = g_starting5BothMode &&
+            scoreboardconfig::ReloadStarting5Both(g_customOverlayName);
+        if (g_starting5BothMode && !g_starting5BothLayoutAvailable)
+            g_starting5BothMode = false;
+        std::memset(g_starting5Both, 0, sizeof(g_starting5Both));
+        g_starting5BothActive = g_starting5BothShown = false;
         const bool outroLoaded = scoreboardconfig::ReloadOutro(
             g_customOverlayName);
         const bool lineupsRequired = g_game &&
@@ -6663,15 +7071,19 @@ void CheckPopupHotReload(IDirect3DDevice9* device)
         g_introLayoutAvailable = introLoaded &&
             g_originalIntroDataStore != nullptr;
         g_starting5LayoutAvailable = starting5Loaded &&
-            g_originalPresentationDataStore != nullptr;
+            (g_originalPresentationDataStore != nullptr ||
+             (g_game && g_game->version == GameVersion::Live2006 && g_starting5Enabled06));
         g_outroLayoutAvailable = outroLoaded &&
-            g_originalPresentationDataStore != nullptr;
+            (g_originalPresentationDataStore != nullptr ||
+             (g_game && g_game->version == GameVersion::Live2006 && g_outroEnabled06));
         g_lineupsLayoutAvailable = lineupsRequired && lineupsLoaded &&
             g_originalPresentationDataStore != nullptr && g_game &&
             g_game->version == GameVersion::Live2008;
         if (!playCallLoaded) g_playCall.active = false;
         if (!introLoaded) g_intro.active = false;
         if (!starting5Loaded) g_starting5.active = false;
+        if (g_starting5BothMode && !g_starting5BothLayoutAvailable)
+            g_starting5BothActive = false;
         if (!starting5Loaded) g_starting5Pending.active = false;
         if (!outroLoaded) g_outro.active = false;
         if (!lineupsLoaded) {
@@ -6765,6 +7177,10 @@ HRESULT WINAPI HookPresent(IDirect3DDevice9* device, const RECT* sourceRect,
 
     if (SUCCEEDED(device->BeginScene())) {
         RenderConfiguredOverlays(device);
+        sportsticker::Render(device, g_customOverlayName,
+            overlayRenderScale, g_customOverlayEnabled &&
+            g_lastState.gameValid == 1 && !g_fullScreenTransitionActive);
+        transition::Render(device);
         device->EndScene();
     }
 
@@ -7144,6 +7560,27 @@ void Initialize(const GameAddresses& game)
     g_game = &game;
     g_originalSendEvent = reinterpret_cast<SendEventFn>(game.sendEvent);
     LoadCustomOverlaySettings();
+    if (g_customOverlayEnabled && game.version != GameVersion::Live2005) {
+        scoreboardconfig::LoadStarting5(g_customOverlayName);
+        g_starting5BothMode = scoreboardconfig::GetStarting5().starting5Both;
+    }
+    if (g_customOverlayEnabled && g_starting5BothMode &&
+        game.version != GameVersion::Live2005) {
+        g_starting5BothLayoutAvailable =
+            scoreboardconfig::LoadStarting5Both(g_customOverlayName);
+        AppendDiagnostic("Starting5 display=both layout=%s.\n",
+            g_starting5BothLayoutAvailable ? "ready" : "missing");
+        if (!g_starting5BothLayoutAvailable) g_starting5BothMode = false;
+    }
+    if (g_customOverlayEnabled && game.version == GameVersion::Live2006) {
+        const bool overlays = live07features06::Read().overlays;
+        g_starting5Enabled06 = overlays;
+        g_outroEnabled06 = overlays;
+        g_starting5LayoutAvailable = g_starting5Enabled06 && scoreboardconfig::LoadStarting5(g_customOverlayName);
+        g_outroLayoutAvailable = g_outroEnabled06 && scoreboardconfig::LoadOutro(g_customOverlayName);
+        AppendDiagnostic("06 07_OVERLAYS layouts: Starting5=%s Outro=%s; shared scene bridge required.\n",
+            g_starting5LayoutAvailable ? "ready" : "off/missing", g_outroLayoutAvailable ? "ready" : "off/missing");
+    }
 
     if (g_customOverlayEnabled && game.version == GameVersion::Live2005) {
         patch::SetUChar(0x0054023F + 3, 0); // Generic show

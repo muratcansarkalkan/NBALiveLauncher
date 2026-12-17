@@ -96,6 +96,18 @@
     <ClCompile Include="StageSetup.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="EnhancedAudio.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="SportsTicker.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="Transition.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="Jersey.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Resolutions.h">
@@ -173,6 +185,36 @@
     <ClInclude Include="D3D9HookChain.h">
       <Filter>Source Files</Filter>
     </ClInclude>
+    <ClInclude Include="TimeoutAcceptanceGate_v1.0.h">
+      <Filter>Source Files</Filter>
+    </ClInclude>
+    <ClInclude Include="PresentationBridge06.h">
+      <Filter>Source Files</Filter>
+    </ClInclude>
+    <ClInclude Include="TeamSoundTest06.h">
+      <Filter>Source Files</Filter>
+    </ClInclude>
+    <ClInclude Include="Live07Features06.h">
+      <Filter>Source Files</Filter>
+    </ClInclude>
+    <ClInclude Include="SportsTicker.h">
+      <Filter>Source Files</Filter>
+    </ClInclude>
+    <ClInclude Include="JerseyConfig.h">
+      <Filter>Source Files</Filter>
+    </ClInclude>
+    <ClInclude Include="JerseyNormal.h">
+      <Filter>Source Files</Filter>
+    </ClInclude>
+    <ClInclude Include="JerseyNob.h">
+      <Filter>Source Files</Filter>
+    </ClInclude>
+    <ClInclude Include="JerseyLegacy0708.h">
+      <Filter>Source Files</Filter>
+    </ClInclude>
+    <ClInclude Include="TransitionLayout.h">
+      <Filter>Source Files</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="NBALiveResolution.rc">
@@ -181,6 +223,12 @@
   </ItemGroup>
   <ItemGroup>
     <None Include="ScoreboardThemeSystem_README.md">
+      <Filter>Source Files</Filter>
+    </None>
+    <None Include="JerseyLower05.inc">
+      <Filter>Source Files</Filter>
+    </None>
+    <None Include="TransitionOverlay.inc">
       <Filter>Source Files</Filter>
     </None>
   </ItemGroup>

@@ -7,6 +7,12 @@ using namespace plugin;
 const unsigned int RES_X = GetPrivateProfileIntW(L"DISPLAY", L"RES_X", 640, L".\\main.ini");
 const unsigned int RES_Y = GetPrivateProfileIntW(L"DISPLAY", L"RES_Y", 480, L".\\main.ini");
 const unsigned int INTRO = GetPrivateProfileIntW(L"BOOTUP", L"INTRO", 1, L".\\main.ini");
+const unsigned int KEEP_3D_CROWD_VISIBLE = GetPrivateProfileIntW(
+    L"DISPLAY",
+    L"KEEP_3D_CROWD_VISIBLE",
+    1,
+    L".\\main.ini"
+);
 const float ASPECT_RATIO = static_cast<float>(RES_X) / static_cast<float>(RES_Y);
 const float ASPECT_DIFF = ASPECT_RATIO / 1.33333f;
 static float gAspectScale07 = 1.0f;
@@ -694,12 +700,51 @@ namespace live07 {
     int czWidth = (int)((225.0f * (RES_Y / 480.0f)));
     int czHeight = (int)((303.0f * (RES_Y / 480.0f)));
 
+    // -------------------------------------------------------------------------
+    // NBA Live 07 - keep 3D crowd geometry from being rejected by its native
+    // crowd-specific camera/screen clipping path.
+    //
+    // Verified against the supplied NBA Live 07 executable build:
+    //   size   9,277,440
+    //   SHA256 2f2fcbfb1fe6ee513cddbe2c0d50e0a1ee6aa3a30db8bad4ed58e3bce1597216
+    //
+    // Native per-record crowd processor:
+    //   0x0068B710
+    //
+    // Camera-space early reject:
+    //   0x0068B862
+    //
+    // Four crowd-specific screen-plane rejects:
+    //   0x0068B949
+    //   0x0068B971
+    //   0x0068B999
+    //   0x0068B9C1
+    //
+    // Unlike Live 06, this 07 path does not contain the separate -25.0f
+    // endpoint rejection used by the 06 implementation.
+    // -------------------------------------------------------------------------
+    void InstallKeep3DCrowdVisible07()
+    {
+        if (!KEEP_3D_CROWD_VISIBLE)
+            return;
+
+        // Keep processing after the camera-space test.
+        patch::Nop(0x0068B862, 6);
+
+        // Keep processing after the four crowd-specific clipping-plane tests.
+        patch::Nop(0x0068B949, 6);
+        patch::Nop(0x0068B971, 6);
+        patch::Nop(0x0068B999, 6);
+        patch::Nop(0x0068B9C1, 6);
+    }
+
 }
 
 void Install_LIVE07() {
     using namespace live07;
     patch::RedirectJump(0x438B11, SetPerspectiveProjection07);
     patch::RedirectJump(0x67BE80, SetTestInConicalFrustum07);
+    InstallKeep3DCrowdVisible07();
     InstallHighResolutionAptFonts07();
 
     // APT/frontend timing: remove GameDirector's forced minimum delta of 1.

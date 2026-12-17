@@ -21,7 +21,7 @@ constexpr int ATLAS_WIDTH = ATLAS_COLUMNS * CELL_WIDTH;
 constexpr int ATLAS_ROWS =
     (CHARACTER_COUNT + ATLAS_COLUMNS - 1) / ATLAS_COLUMNS;
 constexpr int ATLAS_HEIGHT = ATLAS_ROWS * CELL_HEIGHT;
-constexpr int MAX_FONT_ATLASES = 16;
+constexpr int MAX_FONT_ATLASES = 64;
 constexpr int MAX_FONT_CONTEXTS = 16;
 
 struct Glyph {

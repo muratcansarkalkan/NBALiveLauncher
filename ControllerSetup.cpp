@@ -980,6 +980,10 @@ namespace {
 
     void Log(const char* message) {
         OutputDebugStringA(message);
+        // Independent of [CONTROLLERS] ENABLED: logging is opt-in.
+        static const bool logToFile =
+            GetPrivateProfileIntA("CONTROLLERS", "LOG_TO_FILE", 0, kIniFile) != 0;
+        if (!logToFile) return;
         HANDLE file = CreateFileA(".\\ControllerSetup.log", FILE_APPEND_DATA,
             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
             FILE_ATTRIBUTE_NORMAL, nullptr);

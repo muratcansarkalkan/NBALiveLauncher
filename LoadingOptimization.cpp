@@ -176,6 +176,15 @@ bool InstallFileCompletionDelay(bool fast) {
 }
 
 void WriteFileWaitInstallStatus(bool installed) {
+    // This report is opt-in and independent of FAST_FILE_WAIT itself.
+    // The optimization remains active when FILE_WAIT_LOG=0.
+    char iniPath[MAX_PATH] = {};
+    const DWORD iniLength = GetModuleFileNameA(nullptr, iniPath, MAX_PATH);
+    if (!iniLength || iniLength >= MAX_PATH) return;
+    char* iniSlash = std::strrchr(iniPath, '\\');
+    if (!iniSlash) return;
+    strcpy_s(iniSlash + 1, MAX_PATH - static_cast<size_t>(iniSlash + 1 - iniPath), "main.ini");
+    if (GetPrivateProfileIntA("LOADING", "FILE_WAIT_LOG", 0, iniPath) == 0) return;
     // One small startup report; does not enable console/file tracing or run
     // during individual file operations. FAST_FILE_WAIT works without profiling.
     char directory[MAX_PATH] = {};

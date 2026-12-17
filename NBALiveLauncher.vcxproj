@@ -111,6 +111,7 @@ xcopy /y "$(TargetDir)$(TargetName).pdb" "C:\Games\NBA LIVE 08\plugins" </Comman
     <ClCompile Include="ControllerSetup.cpp" />
     <ClCompile Include="DebugConsole.cpp" />
     <ClCompile Include="DeviceNavigation.cpp" />
+    <ClCompile Include="EnhancedAudio.cpp" />
     <ClCompile Include="ExitWorkaround.cpp" />
     <ClCompile Include="GameLive06.cpp" />
     <ClCompile Include="GameLive07.cpp" />
@@ -118,6 +119,7 @@ xcopy /y "$(TargetDir)$(TargetName).pdb" "C:\Games\NBA LIVE 08\plugins" </Comman
     <ClCompile Include="GameLive2005.cpp" />
     <ClCompile Include="Gameplay.cpp" />
     <ClCompile Include="GameSetup.cpp" />
+    <ClCompile Include="Jersey.cpp" />
     <ClCompile Include="JumbotronRuntime.cpp" />
     <ClCompile Include="Live07CleanupFix.cpp" />
     <ClCompile Include="LoadingOptimization.cpp" />
@@ -130,7 +132,9 @@ xcopy /y "$(TargetDir)$(TargetName).pdb" "C:\Games\NBA LIVE 08\plugins" </Comman
     <ClCompile Include="ScoreboardRenderer.cpp" />
     <ClCompile Include="ShotClock.cpp" />
     <ClCompile Include="ShotClockGames.cpp" />
+    <ClCompile Include="SportsTicker.cpp" />
     <ClCompile Include="StageSetup.cpp" />
+    <ClCompile Include="Transition.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="AdjustWSUI.h" />
@@ -145,11 +149,17 @@ xcopy /y "$(TargetDir)$(TargetName).pdb" "C:\Games\NBA LIVE 08\plugins" </Comman
     <ClInclude Include="Games.h" />
     <ClInclude Include="GameSetup.h" />
     <ClInclude Include="GameStageInternal.h" />
+    <ClInclude Include="JerseyConfig.h" />
+    <ClInclude Include="JerseyLegacy0708.h" />
+    <ClInclude Include="JerseyNob.h" />
+    <ClInclude Include="JerseyNormal.h" />
     <ClInclude Include="Live07CleanupFix.h" />
+    <ClInclude Include="Live07Features06.h" />
     <ClInclude Include="LoadingOptimization.h" />
     <ClInclude Include="PopupFont.h" />
     <ClInclude Include="PopupTheme.h" />
     <ClInclude Include="PracticeSetupInternal.h" />
+    <ClInclude Include="PresentationBridge06.h" />
     <ClInclude Include="ResolutionMenuStrings.h" />
     <ClInclude Include="Resolutions.h" />
     <ClInclude Include="resource.h" />
@@ -157,13 +167,19 @@ xcopy /y "$(TargetDir)$(TargetName).pdb" "C:\Games\NBA LIVE 08\plugins" </Comman
     <ClInclude Include="ScoreboardRenderer.h" />
     <ClInclude Include="ShotClock.h" />
     <ClInclude Include="ShotClockGames.h" />
+    <ClInclude Include="SportsTicker.h" />
     <ClInclude Include="StageSetup.h" />
+    <ClInclude Include="TeamSoundTest06.h" />
+    <ClInclude Include="TimeoutAcceptanceGate_v1.0.h" />
+    <ClInclude Include="TransitionLayout.h" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="NBALiveResolution.rc" />
   </ItemGroup>
   <ItemGroup>
+    <None Include="JerseyLower05.inc" />
     <None Include="ScoreboardThemeSystem_README.md" />
+    <None Include="TransitionOverlay.inc" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

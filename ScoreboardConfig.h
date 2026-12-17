@@ -68,6 +68,7 @@ constexpr int MAX_ELEMENTS = 64;
 struct Config {
     Element elements[MAX_ELEMENTS];
     int elementCount;
+    bool starting5Both; // Starting5 popup displayMode: sequential or both
     int referenceWidth;
     int referenceHeight;
     ScaleMode scaleMode;
@@ -172,6 +173,7 @@ const Config& GetViolation();
 const Config& GetPlayCall();
 const Config& GetIntro();
 const Config& GetStarting5();
+const Config& GetStarting5Both();
 const Config& GetOutro();
 const Config& GetLineups();
 const Config& GetPlayerFoul();
@@ -186,6 +188,8 @@ bool LoadIntro(const char* themeName);
 bool ReloadIntro(const char* themeName);
 bool LoadStarting5(const char* themeName);
 bool ReloadStarting5(const char* themeName);
+bool LoadStarting5Both(const char* themeName);
+bool ReloadStarting5Both(const char* themeName);
 bool LoadOutro(const char* themeName);
 bool ReloadOutro(const char* themeName);
 bool LoadLineups(const char* themeName);

@@ -11,6 +11,11 @@ namespace NBALiveTurnoverFix {
     bool Install() noexcept;
 }
 
+namespace transition {
+    bool Initialize();
+    bool Shutdown();
+}
+
 void EnableWindowed();
 void InitializeShotClock();
 void InitializeStartupTeams();
@@ -25,6 +30,8 @@ void InitializeCustomCamera();
 void InitializeArenaLighting();
 void InitializeAntiAliasing();
 void InitializeDebugLogging();
+void InitializeEnhancedAudio();
+void InitializeJerseys();
 
 void NBAResolution0508() {
     switch (FM::GetEntryPoint()) {
@@ -35,7 +42,6 @@ void NBAResolution0508() {
     case 0x40109F:
         if (patch::GetFloat(0xBD832C) == 1.3333334f) { // NBA Live 06 1.0 NOCD
             Install_LIVE06();
-
         }
         else if (patch::GetFloat(0xBBBC3C) == 1.3333334f) { // NBA Live 07 1.1 NOCD
             Install_LIVE07();
@@ -56,6 +62,7 @@ public:
         InitializeMemoryUpgrader();
         InstallExitWorkaround();
         InitializeCustomPaths();
+        InitializeEnhancedAudio();
         InitializeCustomCamera();
         InitializeArenaLighting();
 
@@ -63,6 +70,7 @@ public:
         // rendering device. Disabled unless [DISPLAY] ANTI_ALIASING=1.
         InitializeAntiAliasing();
         NBAResolution0508();
+        transition::Initialize();
 
         if (NBALiveTurnoverFix::Install()) {
             OutputDebugStringA("[NBALiveTurnoverFix] Installed.\n");
@@ -82,5 +90,8 @@ public:
         InitializeStadiumDornaConfig();
         InitializeJumbotronRuntime();
         InitializeAntiAliasing();
+
+        InitializeCustomPaths();
+        InitializeJerseys();
     }
 } g_nbaLiveLauncher;

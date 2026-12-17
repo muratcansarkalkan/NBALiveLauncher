@@ -101,6 +101,11 @@ uint32_t gLastCount = 0;
 std::string ConfigurationPath();
 void Log(const char* line) noexcept {
     OutputDebugStringA(line);
+    // This component is configured by DeviceNavigation.ini, NOT main.ini.
+    // Check the flag before constructing/opening the log path.
+    static const bool logToFile =
+        GetPrivateProfileIntA("DEVICE_NAVIGATION", "LOG_TO_FILE", 0, ConfigurationPath().c_str()) != 0;
+    if (!logToFile) return;
     std::string path = ConfigurationPath();
     const size_t separator = path.find_last_of("\\/");
     path.resize(separator == std::string::npos ? 0 : separator + 1);

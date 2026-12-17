@@ -49,6 +49,10 @@ bool gLoggedUnsupportedNativeMode = false;
 
 bool gRetryLive06PlayoffSeries = false;
 
+// Live 06 supplies its rules at game handoff. Save the decoded value rather
+// than borrowing the OptionsSettings pointer from the diagnostic logger.
+static PostseasonStage gLive06HandoffStage = STAGE_REGULAR;
+
 bool gLoggedForcedScheduleGetter = false;
 
 bool gLoggedForcedScheduleSelection = false;
@@ -1952,6 +1956,70 @@ void ApplyForcedSeriesState(void* options)
         }
     }
 
+// Native Live 06 can report a presentation round outside 0..6 even
+// during a valid playoff game. Resolve it from the validated playoff schedule.
+// Called only after the native playoff-mode check and forced-stage checks.
+PostseasonStage ResolveLive06ScheduleStage(int nativeRound)
+    {
+        __try
+        {
+            const unsigned char* scheduleInfo =
+                *reinterpret_cast<unsigned char**>(0x00CB2AE0);
+            if (!scheduleInfo)
+                return STAGE_REGULAR;
+
+            const unsigned int currentGame =
+                *reinterpret_cast<const unsigned short*>(scheduleInfo + 0x64);
+            if (currentGame == 0u || currentGame > 15u * 7u)
+                return STAGE_REGULAR;
+
+            Live06ScheduleGame current = {};
+            if (!ReadLive06ScheduleGame(currentGame, current))
+                return STAGE_REGULAR;
+
+            const short homeTeam = ReadScheduleShort(current, 20);
+            const short awayTeam = ReadScheduleShort(current, 26);
+            if (homeTeam < 0 || awayTeam < 0 || homeTeam == awayTeam)
+                return STAGE_REGULAR;
+
+            const unsigned int slot = ((currentGame - 1u) % 15u) + 1u;
+            PostseasonStage stage = STAGE_REGULAR;
+            if (slot <= 4u) stage = STAGE_WCR1;
+            else if (slot <= 8u) stage = STAGE_ECR1;
+            else if (slot <= 10u) stage = STAGE_WCSF;
+            else if (slot <= 12u) stage = STAGE_ECSF;
+            else if (slot == 13u) stage = STAGE_WCF;
+            else if (slot == 14u) stage = STAGE_ECF;
+            else if (slot == 15u) stage = STAGE_FINALS;
+
+            if (gPlayoffStateDebug)
+            {
+                static int lastRound = -1;
+                static unsigned int lastGame = 0u;
+                static PostseasonStage lastStage = STAGE_REGULAR;
+                if (nativeRound != lastRound || currentGame != lastGame ||
+                    stage != lastStage)
+                {
+                    char message[256] = {};
+                    sprintf_s(message, sizeof(message),
+                        "[CustomPaths] PLAYOFF_06_STAGE_FALLBACK round=%d "
+                        "scheduleId=%u bracketSlot=%u stage=%s homeTeam=%d awayTeam=%d\n",
+                        nativeRound, currentGame, slot, StageName(stage),
+                        static_cast<int>(homeTeam), static_cast<int>(awayTeam));
+                    WritePlayoffStateLog(message);
+                    lastRound = nativeRound;
+                    lastGame = currentGame;
+                    lastStage = stage;
+                }
+            }
+            return stage;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return STAGE_REGULAR;
+        }
+    }
+
 PostseasonStage GetPostseasonStage(void* suppliedOptions)
     {
         if (gForcedNativeGameMode != NATIVE_MODE_OFF)
@@ -1997,6 +2065,11 @@ PostseasonStage GetPostseasonStage(void* suppliedOptions)
             if (round == 1)
                 return STAGE_WCR1;
 
+            // Preserve all known native round mappings and forced settings.
+            // Only Live 06 uses this fallback for unrecognized native rounds.
+            if (gGameVersion == GAME_LIVE_06)
+                return ResolveLive06ScheduleStage(round);
+
             return STAGE_REGULAR;
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
@@ -2014,8 +2087,11 @@ PostseasonStage PrepareGameContext(void* suppliedOptions)
         ApplyForcedNativeGameMode(options);
         ApplyGlobalForcedStage(options);
         ApplyForcedSeriesState(options);
+        const PostseasonStage stage = GetPostseasonStage(options);
+        if (gGameVersion == GAME_LIVE_06)
+            gLive06HandoffStage = stage;
         LogPlayoffStateSnapshot(options);
-        return GetPostseasonStage(options);
+        return stage;
 }
 
 bool InstallLive06AccessorEntryHook(
@@ -2748,8 +2824,10 @@ namespace
     void StartingFiveLog(const char* line, bool forceToFile = false)
     {
         OutputDebugStringA(line);
-        if (!gStartingFiveTrace && !forceToFile)
+        if (!gStartingFiveTrace)
             return;
+        // STARTING5_TRACE=0 suppresses file output, even for forced startup markers.
+        (void)forceToFile;
         HANDLE f = CreateFileA(".\\StartupTeams.log", FILE_APPEND_DATA,
             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
             FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -3700,16 +3778,12 @@ bool GetGameSetupPostseasonPresentation(
 
     std::memset(presentation, 0, sizeof(*presentation));
 
-    // For Live 06, the diagnostic/game-handoff path already captured the
-    // actual OptionsSettings pointer. Reuse that exact verified context
-    // instead of asking GetCurrentOptions(nullptr), which has no Live 06
-    // global resolver.
-    void* options = nullptr;
-    if (custompaths::gGameVersion == custompaths::GAME_LIVE_06)
-        options = custompaths::gLastPlayoffSnapshotOptions;
-
     const custompaths::PostseasonStage stage =
-        custompaths::GetPostseasonStage(options);
+        custompaths::gGameVersion == custompaths::GAME_LIVE_06 &&
+        custompaths::gForcedNativeGameMode == custompaths::NATIVE_MODE_OFF &&
+        !custompaths::gForcedStageEnabled
+            ? custompaths::gLive06HandoffStage
+            : custompaths::GetPostseasonStage(nullptr);
 
     presentation->stage = static_cast<int>(stage);
     presentation->active = stage != custompaths::STAGE_REGULAR;

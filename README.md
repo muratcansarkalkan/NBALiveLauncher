@@ -27,6 +27,8 @@ fixes in a single plugin.
 -   Custom in-game lineup graphics in NBA Live 08
 -   F5 live reload for custom popup packages
 -   F6 CSV box-score export with player names
+-   F7 sports ticker with scores and news from a text feed
+-   Custom transition animations for each popup package
 -   Stadium Server with arena-specific courts, backboards, Dornas,
     cameras, and configuration
 -   Playoffs, Conference Finals, and NBA Finals stadium asset overrides
@@ -39,6 +41,11 @@ fixes in a single plugin.
 -   Forced playoff-stage/series presentation context for testing and custom setups
 -   Additional `faces\` file-search path
 -   Increased game memory for larger custom assets
+-   Jersey compatibility: legacy numbers and lower-jersey surnames
+-   NBA Live 06 Practice set-up for a chosen player
+-   NBA Live 07 ditties, team chants, cutscenes and overlays in NBA Live 06
+-   Bench seating control in NBA Live 06
+-   Fast, reliable exit, including Alt+F4
 -   Expanded debugger and crash diagnostics
 -   Additional game-specific stability and rendering fixes
 
@@ -128,6 +135,36 @@ resolution options.
 The resolution text displayed by the game's own menus has also been
 updated for the expanded resolution support.
 
+Supported resolutions:
+
+| Game | Resolutions |
+| --- | --- |
+| NBA Live 2005, 06, 07 | 640x480, 800x600, 1024x768, 1280x720, 1280x1024, 1366x768, 1440x900, 1600x900, 1920x1080, 2560x1440 |
+| NBA Live 08 | 640x480, 800x600, 1024x768, 1280x720, 1280x1024, 1366x768, 1440x900, 1600x900, 1600x1200, 1680x1050, 1920x1080, 2560x1440, 3440x1440, 3840x1080 |
+
+Set `RES_X` and `RES_Y` to a pair from the list for your game.
+
+Additional `[DISPLAY]` options:
+
+``` ini
+[DISPLAY]
+KEEP_3D_CROWD_VISIBLE=1
+CROWD_SPAN_PADDING=8
+FORCE_BENCH_LOD_B=0
+FORCE_PLAYER_LOD_B_FROM_C_D=0
+ANTI_ALIAS_DEBUGGING=0
+```
+
+-   `KEEP_3D_CROWD_VISIBLE` keeps the 3D crowd drawn in widescreen
+    (NBA Live 06).
+-   `CROWD_SPAN_PADDING` adds extra crowd width. Raise it if the crowd shows
+    gaps at the screen edges (NBA Live 06).
+-   `FORCE_BENCH_LOD_B` shows bench players at the "B" level of detail
+    (NBA Live 2005 and 06).
+-   `FORCE_PLAYER_LOD_B_FROM_C_D` shows players that would use the lowest
+    levels of detail at level B (NBA Live 06).
+-   `ANTI_ALIAS_DEBUGGING=1` writes `msaa_debug.log` for troubleshooting.
+
 -   `WINDOWED=1` enables windowed mode.
 -   `WINDOWED=0` uses fullscreen mode.
 -   `INTRO=1` enables intro videos.
@@ -175,7 +212,8 @@ Supported supersampling percentages are:
 -   `200`
 
 When supersampling is enabled, the current renderer uses SSAA instead of
-MSAA for that run.
+MSAA for that run. If the game shows a black screen after enabling
+anti-aliasing, turn both options off and enable them one at a time.
 
 ## Frontend Font Improvements
 
@@ -287,6 +325,77 @@ overlays, Starting 5 graphics, fonts, images, bindings, animations, and
 other popup content, see the **Scoreboard Theme Editor User Guide**:
 
 https://github.com/muratcansarkalkan/ScoreboardThemeEditor/blob/main/USER_GUIDE.md
+
+### Playoff Presentation Bindings
+
+Every overlay frame receives the playoff context, so any popup package can
+use these bindings:
+
+-   Text: `playoff.roundText`, `playoff.seriesText`, `playoff.active`,
+    `playoff.stage`, `playoff.seriesGame`, `playoff.homeWins`,
+    `playoff.awayWins`
+-   Images: `playoff.roundImage`, `playoff.seriesLeaderLogo`
+
+Round images are optional files in the package's `scoreboard\images`
+folder: `playoffs.png`, `ecr1.png`, `wcr1.png`, `ecsf.png`, `wcsf.png`,
+`ecf.png`, `wcf.png` and `finals.png`. A missing file simply shows nothing.
+
+`playoff.seriesText` (for example "BOS leads 2-1") is filled only when the
+series is forced with the `[PLAYOFF]` options below. In normal playoff games
+the series line is left blank.
+
+### Transitions
+
+A popup package can supply its own transition animation by including
+`transition\xtrans.viv`. If the file is missing, the game's own transition
+is used.
+
+``` ini
+[OVERLAY]
+DISABLE_TRANSITIONS=0
+```
+
+-   `DISABLE_TRANSITIONS=1` hides transition animations for every popup
+    package.
+-   To hide them for one package only, add `transition\transition.ini` to
+    that package:
+
+    ``` ini
+    [TRANSITION]
+    ENABLED=0
+    ```
+
+-   `CUSTOM_OVERLAY=0` ignores all package settings.
+-   Restart the game after changing a transition archive or setting.
+
+The custom archive replaces only the game's `xtrans.viv`. It must be built
+from assets compatible with your game version. All other files load
+normally, and a missing or unreadable custom archive falls back to the
+game's own.
+
+### Sports Ticker
+
+Press **F7** during a match to show or hide a ticker along the bottom of the
+screen. It starts hidden every time the game launches. It reads a text feed
+at:
+
+``` text
+popups\<package name>\ticker\feed.txt
+```
+
+Each line is a score or a news item:
+
+``` text
+SCORE|BOS 104 - NYK 99|FINAL
+NEWS|Headline text|Source name
+GAME:NBA|BOS|104|NYK|99|FINAL|logos/bos.png|logos/nyk.png
+```
+
+`SCORE:NBA|...` and `NEWS:NFL|...` show a league label. The feed holds up to
+32 lines of plain ASCII text and is re-read about once per second, so an
+external program can update it while you play. The ticker's look (scrolling
+or flipping, colors, sizes, layers) is set in `ticker\ticker.json`.
+For the full format, see `README_TICKER.md`.
 
 ## Box Score Export
 
@@ -445,6 +554,14 @@ EBO Tools**:
 
 https://github.com/muratcansarkalkan/EBOTools/
 
+## Bench Seating (NBA Live 06)
+
+Bench players can be forced to sit or stand for each stadium. Settings are
+read from a `bench.json` file for the stadium, with separate `home` and
+`away` lists of seven slots, and each slot can be `default`, `seated` or
+`floor`. A missing file leaves the game's own behavior. Position offsets are
+not applied. See `README_BENCH.md` for the format and testing notes.
+
 ## Included Arenas
 
 The release package includes **four configured arenas** with Dorna,
@@ -503,6 +620,82 @@ been resolved. Set `ARENA_FORCE=1` to replace an already resolved venue.
 Optional diagnostics are available with `STARTING5_TRACE=1` and
 `ARENA_TRACE=1`. Starting-five diagnostics are written to
 `StartupTeams.log`.
+
+### NBA Live 06 Practice Set-up
+
+Practice mode can start with a chosen player and jersey.
+
+``` ini
+[PRACTICE]
+PROFILE_ENABLED=1
+KIND=0
+PLAYER_DB_ID=-1
+JERSEY_ID=-1
+USE_KEYBOARD=0
+AUTO_SELECT_MODE=0
+```
+
+`KIND` must be `0` (a player) and `PLAYER_DB_ID` must be a valid player
+database ID. `JERSEY_ID=-1` leaves the jersey alone. `USE_KEYBOARD=1`
+assigns the keyboard. `AUTO_SELECT_MODE=1` picks Practice automatically from
+the menu. If the profile is invalid, nothing is changed.
+
+## Jersey Compatibility
+
+The launcher can enable legacy jersey numbers and lower-jersey surnames
+(names on the shorts) for jerseys in NBA Live 2005, 06, 07 and 08. Which
+jerseys use these features is set in `assets\jerseys.json`:
+
+``` json
+{
+  "2005numbers": { "jersey_id": true },
+  "nobonlower":  { "jersey_id": true }
+}
+```
+
+`2005numbers` enables the legacy numbers, and `nobonlower` puts the
+surname on the lower jersey. Use the jersey names from your roster files. The
+older flat form (just `"jersey_id": true` entries) also works, but the two
+forms can't be mixed in one file. If the file can't be read, the game's
+normal jerseys are used.
+
+``` ini
+[JERSEY]
+JERSEY_LOWER_COORD_FIX=1
+JERSEY_LOG=0
+```
+
+`JERSEY_LOWER_COORD_FIX` corrects the position of lower-jersey names.
+`JERSEY_LOG=1` writes a log for troubleshooting.
+
+## NBA Live 07 Features in NBA Live 06
+
+NBA Live 06 can play NBA Live 07's team ditties and chants and use its
+cutscenes and overlays.
+
+``` ini
+[AUDIO]
+07_DITTIES=0
+07_TEAMCHANTS=0
+07_TEAM_CHANTS=0
+07_TEAM_SOUND_TEST=0
+
+[PRESENTATION]
+07_CUTSCENES=0
+07_OVERLAYS=0
+```
+
+-   `07_DITTIES=1` plays the 07 ditties.
+-   `07_TEAMCHANTS=1` plays the 07 team chants. It needs `07_DITTIES=1`.
+-   `07_TEAM_CHANTS=1` turns on the automatic team-sound system, and
+    `07_TEAM_SOUND_TEST=1` is a test mode for auditioning team sounds.
+-   `07_CUTSCENES=1` and `07_OVERLAYS=1` use NBA Live 07's cutscenes and
+    on-screen overlays.
+
+These options need NBA Live 07's sound and scene files in the game folder.
+Result-based outro music and timeout cues are included. Custom music pools
+can be set with `[AUDIO_07_MUSIC_POOLS]` (`B` and `HIGH`). For the
+intro/outro details, see `README_AUDIO_v1.7.1.md`.
 
 ## Controller Setup
 
@@ -587,8 +780,8 @@ FORCE_AWAY_WINS=-1
 LOG_STATE=0
 ```
 
-`FORCE_STAGE` accepts `OFF`, `PLAYOFF`, `ECSF`, `WCSF`, `ECF`, `WCF`, or
-`FINALS`. When `GLOBAL_GAME_MODE=0`, the forced stage is limited to the
+`FORCE_STAGE` accepts `OFF`, `PLAYOFF`, `ECR1`, `WCR1`, `ECSF`, `WCSF`, `ECF`,
+`WCF`, or `FINALS`. When `GLOBAL_GAME_MODE=0`, the forced stage is limited to the
 stadium/event-asset context. `GLOBAL_GAME_MODE=1` also promotes the game
 into the corresponding playoff presentation context where supported.
 
@@ -676,6 +869,17 @@ a capture as soon as the profiler is initialized and F9 can still stop it.
 The profiler is currently a verified NBA Live 06 development feature;
 `FAST_FILE_WAIT` is implemented separately for NBA Live 2005–08.
 
+## Exit and Gameplay Fixes
+
+-   **Fast exit:** closing the game no longer hangs. **Alt+F4** asks the game
+    to close normally and, if it doesn't within a short time, ends it. It
+    reacts only while an NBA Live window is in front.
+-   **Turnover fix (NBA Live 06):** corrects a wrongly counted turnover when
+    a defender knocks the ball out of bounds but the offense keeps
+    possession.
+-   **NBA Live 07 cleanup guard:** protects against a crash when quitting a
+    game in progress (`LIVE07_CLEANUP_FIX=1`).
+
 ## Debugger
 
 NBA Live Launcher includes an optional debugging console intended
@@ -715,7 +919,57 @@ CONSOLE=0
 
 for normal gameplay when debugging output is not needed.
 
+## Hotkeys
+
+| Key | What it does |
+| --- | --- |
+| **F5** | Reload the current popup package |
+| **F6** | Export the box score as CSV files |
+| **F7** | Show or hide the sports ticker |
+| **F9** | Start or stop a loading capture (NBA Live 06, `AUTO_CAPTURE=0`) |
+| **Alt+F4** | Close the game |
+
+## Troubleshooting
+
+-   **Nothing changed in the game.** Check that the ASI loader files
+    (`d3d9.dll`, `oledlg.dll`) and the `plugins` folder are in the game's root
+    folder, and that your executable is one of the supported NO-CD versions:
+    NBA Live 2005 1.0, NBA Live 06 1.0, NBA Live 07 1.1 and NBA Live 08 1.0.
+    On any other executable the launcher does nothing.
+-   **My settings are ignored.** `main.ini` must be in the game's root folder,
+    and the game must be started from that folder. Put each setting on its own
+    line, and put comments on their own lines starting with `;`, not after a
+    value.
+-   **Black screen after enabling anti-aliasing.** Turn off `ANTI_ALIASING` and
+    `SUPERSAMPLING`, then enable one at a time. Don't use both together.
+-   **No custom graphics.** Check that `CUSTOM_OVERLAY=1` and that
+    `CUSTOM_OVERLAY_NAME` matches a popup package folder. The name may use
+    letters, digits, `_` and `-` only.
+-   **A team, jersey or lineup setting isn't used.** An invalid starting five
+    (repeated or out-of-range positions) is ignored. Turn on
+    `STARTING5_TRACE=1` or `ARENA_TRACE=1` in `[STARTUP]` to see why.
+-   **Reporting a problem.** Set `[DEBUG] CONSOLE=1`, repeat the problem, and
+    send the files in the `logs` folder with your `main.ini`, game name and
+    version, and a description of what happened.
+
+## Uninstalling
+
+Delete `NBALiveLauncher.asi` from the `plugins` folder. The launcher never
+changes your game files, so the game then runs as before.
+
 ## Changelog
+
+### v0.6
+
+-   Added custom per-package transition archives (`xtrans.viv`) and
+    `DISABLE_TRANSITIONS` for NBA Live 2005–08.
+-   Added the F7 sports ticker.
+-   Added NBA Live 07 ditties, team chants, cutscenes and overlays in NBA Live
+    06.
+-   Added jersey compatibility (`jerseys.json`) and NBA Live 06 bench seating
+    control.
+-   Added NBA Live 06 Practice set-up and shared playoff bindings for all
+    popup types.
 
 ### v0.5
 
@@ -889,6 +1143,9 @@ Open `NBALiveLauncher.sln`, configure the required local include paths,
 and build the Win32 configuration.
 
 The Scoreboard Theme Editor is a separate .NET application.
+
+Developers: see `README_DEVELOPER.md` for the module layout and full technical
+reference.
 
 ## Credits
 

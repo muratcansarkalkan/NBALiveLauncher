@@ -9,6 +9,12 @@ using namespace plugin;
 const unsigned int RES_X = GetPrivateProfileIntW(L"DISPLAY", L"RES_X", 640, L".\\main.ini");
 const unsigned int RES_Y = GetPrivateProfileIntW(L"DISPLAY", L"RES_Y", 480, L".\\main.ini");
 const unsigned int INTRO = GetPrivateProfileIntW(L"BOOTUP", L"INTRO", 1, L".\\main.ini");
+const unsigned int KEEP_3D_CROWD_VISIBLE = GetPrivateProfileIntW(
+    L"DISPLAY",
+    L"KEEP_3D_CROWD_VISIBLE",
+    1,
+    L".\\main.ini"
+);
 const float ASPECT_RATIO = static_cast<float>(RES_X) / static_cast<float>(RES_Y);
 
 namespace live2005 {
@@ -528,6 +534,54 @@ namespace live2005 {
     int czHeight = (int)((303.0f * (RES_Y / 480.0f)));
 
     // -------------------------------------------------------------------------
+    // NBA Live 2005 - keep 3D crowd geometry from being rejected by the
+    // crowd-specific camera/screen clipping path.
+    //
+    // Verified executable:
+    //   size   8,740,864
+    //   SHA256 af79f88ec7c18ef18d60bbc1965f64a0237ab11385b7d1fb2cfa1abb369ea74b
+    //
+    // Native per-record crowd processor:
+    //   0x007C2890
+    //
+    // -25.0f endpoint reject:
+    //   final continue branch at 0x007C2971
+    //
+    // Camera-space early reject:
+    //   0x007C29F2
+    //
+    // Four crowd-specific screen-plane rejects:
+    //   0x007C2AB7
+    //   0x007C2ADB
+    //   0x007C2AFF
+    //   0x007C2B23
+    //
+    // This is structurally the closest match to Live 06 and includes the same
+    // separate -25.0f endpoint rejection that 06 has.
+    // -------------------------------------------------------------------------
+    void InstallKeep3DCrowdVisible05()
+    {
+        if (!KEEP_3D_CROWD_VISIBLE)
+            return;
+
+        // Stock:
+        //   007C2971  jp short 007C2980
+        //
+        // Make the final branch unconditional so the "both endpoints below
+        // -25.0f" case continues instead of returning.
+        patch::SetUChar(0x007C2971, 0xEB);
+
+        // Camera-space early rejection.
+        patch::Nop(0x007C29F2, 6);
+
+        // Four crowd-specific clipping-plane rejection branches.
+        patch::Nop(0x007C2AB7, 6);
+        patch::Nop(0x007C2ADB, 6);
+        patch::Nop(0x007C2AFF, 6);
+        patch::Nop(0x007C2B23, 6);
+    }
+
+    // -------------------------------------------------------------------------
     // NBA Live 2005 APT frontend timing normalization
     //
     // Proven native path:
@@ -630,6 +684,7 @@ void Install_LIVE2005() {
     // Change aspect ratio in-game
     patch::RedirectJump(0x6EC921, SetPerspectiveProjection05);
     patch::RedirectJump(0x728050, SetTestInConicalFrustum);
+    InstallKeep3DCrowdVisible05();
     InstallHighResolutionAptFonts05();
 
     // Decouple APT timeline progression from the uncapped frontend loop.

@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.6
+
+### Presentation and Graphics
+
+- Added custom per-popup-package transition archives (`xtrans.viv`), `DISABLE_TRANSITIONS`, and per-package `transition.ini`, for NBA Live 2005-08.
+- Added the F7 sports ticker, fed from `ticker\feed.txt`.
+- Added shared playoff bindings (`playoff.*`) available to every popup type.
+
+### NBA Live 06
+
+- Added NBA Live 07 ditties, team chants, cutscenes and overlays in NBA Live 06.
+- Added Practice set-up for a chosen player and jersey.
+- Added bench seating control.
+
+### Jerseys
+
+- Added jersey compatibility through `assets\jerseys.json`: legacy numbers and lower-jersey surnames.
+
 ## v0.5
 
 ### Game Setup and Controllers

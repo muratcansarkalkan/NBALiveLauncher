@@ -15,6 +15,7 @@ Config g_violationConfig = {};
 Config g_playCallConfig = {};
 Config g_introConfig = {};
 Config g_starting5Config = {};
+Config g_starting5BothConfig = {};
 Config g_outroConfig = {};
 Config g_lineupsConfig = {};
 Config g_playerFoulConfig = {};
@@ -25,6 +26,7 @@ bool g_violationLoaded = false;
 bool g_playCallLoaded = false;
 bool g_introLoaded = false;
 bool g_starting5Loaded = false;
+bool g_starting5BothLoaded = false;
 bool g_outroLoaded = false;
 bool g_lineupsLoaded = false;
 bool g_playerFoulLoaded = false;
@@ -36,6 +38,7 @@ char g_violationTheme[64] = {};
 char g_playCallTheme[64] = {};
 char g_introTheme[64] = {};
 char g_starting5Theme[64] = {};
+char g_starting5BothTheme[64] = {};
 char g_outroTheme[64] = {};
 char g_lineupsTheme[64] = {};
 char g_playerFoulTheme[64] = {};
@@ -536,6 +539,7 @@ void ParseElements(const std::string& json, Config* c)
 
 void Parse(const std::string& json, Config* c)
 {
+    c->starting5Both = StringValue(json, "displayMode", "sequential") == "both";
     c->referenceWidth = Integer(json, "referenceWidth", c->referenceWidth);
     c->referenceHeight = Integer(json, "referenceHeight", c->referenceHeight);
     std::string scale = StringValue(json, "scaleMode", "uniform");
@@ -761,6 +765,7 @@ const Config& GetViolation() { return g_violationConfig; }
 const Config& GetPlayCall() { return g_playCallConfig; }
 const Config& GetIntro() { return g_introConfig; }
 const Config& GetStarting5() { return g_starting5Config; }
+const Config& GetStarting5Both() { return g_starting5BothConfig; }
 const Config& GetOutro() { return g_outroConfig; }
 const Config& GetLineups() { return g_lineupsConfig; }
 const Config& GetPlayerFoul() { return g_playerFoulConfig; }
@@ -971,6 +976,40 @@ bool ReloadStarting5(const char* themeName)
     g_starting5Loaded = false;
     g_starting5Theme[0] = '\0';
     return LoadStarting5(themeName);
+}
+
+bool LoadStarting5Both(const char* themeName)
+{
+    if (g_starting5BothLoaded && std::strcmp(g_starting5BothTheme, themeName) == 0)
+        return true;
+    Config next;
+    SetDefaults(&next);
+    next.width = 1160.0f;
+    next.height = 345.0f;
+    next.offsetY = 90.0f;
+    next.overlayZ = 45;
+    next.holdMilliseconds = 6500;
+    std::string path = GameDirectory() + "\\assets\\popups\\" + themeName +
+        "\\starting5\\starting5_both.json";
+    std::string json;
+    if (!ReadFile(path.c_str(), &json)) {
+        std::snprintf(g_lastError, sizeof(g_lastError), "Could not read %s", path.c_str());
+        return false;
+    }
+    Parse(json, &next);
+    g_starting5BothConfig = next;
+    g_starting5BothLoaded = true;
+    std::strncpy(g_starting5BothTheme, themeName, sizeof(g_starting5BothTheme) - 1);
+    g_starting5BothTheme[sizeof(g_starting5BothTheme) - 1] = '\0';
+    g_lastError[0] = '\0';
+    return true;
+}
+
+bool ReloadStarting5Both(const char* themeName)
+{
+    g_starting5BothLoaded = false;
+    g_starting5BothTheme[0] = '\0';
+    return LoadStarting5Both(themeName);
 }
 
 bool LoadOutro(const char* themeName)

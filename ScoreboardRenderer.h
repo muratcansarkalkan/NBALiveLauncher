@@ -64,6 +64,14 @@ struct Frame {
     D3DCOLOR starting5SecondaryColor;
     IDirect3DTexture9* starting5TeamLogo;
     IDirect3DTexture9* starting5PlayerPortraits[5];
+    bool starting5Both;
+    const char* starting5BothNames[2][5]; // 0=away, 1=home; PG through C
+    const char* starting5BothFullNames[2][5];
+    const char* starting5BothNumbers[2][5];
+    const char* starting5BothTeamNames[2];
+    const char* starting5BothCityNames[2];
+    IDirect3DTexture9* starting5BothLogos[2];
+    IDirect3DTexture9* starting5BothPortraits[2][5];
     const char* outroValues[15];
     const char* lineupsValues[14];
     const char* playerFirstName;
@@ -93,6 +101,8 @@ struct Frame {
 
     const char* statValues[15];
     int statValueCount;
+    // Appended so all existing frame fields keep their current offsets.
+    const char* statCityName;
 };
 
 void Render(IDirect3DDevice9* device, const Frame& frame,
